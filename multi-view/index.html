@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>学習編 ― 複数画像を入力にして「回せる」仕組みを3段階で試す</title>
+<style>body{font-family:system-ui,sans-serif;background:#101623;color:#eef2f7;margin:0;padding:22px 14px 40px}
+.wrap{max-width:760px;margin:0 auto}h1{font-size:21px}h2{font-size:16px;color:#ffd94d;margin-top:28px}
+p,li{color:#c3cedd;font-size:13.5px;line-height:1.8}img.shot{max-width:100%;border-radius:10px;background:#f8f6fb}
+a{color:#ffd94d}code{background:#1d2639;border-radius:5px;padding:0 5px;color:#ffd94d}
+.card{background:#171f30;border:1px solid #3a4152;border-radius:14px;padding:16px 20px;margin-top:14px}
+.inputs{display:flex;gap:4px;flex-wrap:wrap}.inputs img{width:86px;border-radius:6px;background:#f8f6fb}</style></head>
+<body><div class="wrap">
+<h1>学習編 ― 複数画像を入力にして「回せる」仕組み、3段階</h1>
+<p>被写体は SDF キャラ「まる」を自前ソフトレンダラで撮った多視点画像（16視点）。
+同じ入力から「回せる表現」を作る方法を、仮定の強さの順に3段階試した比較デモ。</p>
+<h2>共通の入力（16視点レンダリング）</h2>
+<div class="inputs">
+<img src="input/v00.png"><img src="input/v02.png"><img src="input/v04.png"><img src="input/v06.png">
+<img src="input/v08.png"><img src="input/v10.png"><img src="input/v12.png"><img src="input/v14.png">
+</div>
+<p>0°〜337.5° を 22.5° 刻みで16枚（<code>input/</code>、manifest.json に角度対応）。</p>
+
+<div class="card"><h2 style="margin-top:0">段階1 ― 単純補間（クロスフェード）</h2>
+<p>4枚（正面・右・背面・左）の間を混ぜるだけ。中間角度で二重像になる。
+視差が原理的に出ない。→ <a href="stage1/index.html">触れるデモ</a></p>
+<img class="shot" src="shots/stage1_ghost.png">
+<p>左: 正面 / 中央: 45°の補間（ツノが2本、腕が透けるゴースト） / 右: 右面</p></div>
+
+<div class="card"><h2 style="margin-top:0">段階2 ― 幾何再投影（アラウンドビュー式）</h2>
+<p>地面＝平面という幾何を仮定し、4カメラから俯瞰を再投影合成する。
+地面は合う。仮定の外にある立体物（キャラ）は床に伸びて貼り付く。
+→ <a href="stage2/index.html">触れるデモ</a></p>
+<img class="shot" src="shots/stage2_topdown.png">
+<p>合成した俯瞰ビュー：チェッカーは連続するが、キャラは十字状のゴーストになる。</p></div>
+
+<div class="card"><h2 style="margin-top:0">段階3 ― 学習（簡易 3DGS）</h2>
+<p>幾何を仮定も補間もせず、画像に合う「回せる表現」自体を最適化で作る。
+1,720個の3Dガウシアンを、共分散投影＋α合成の本物のパイプラインで学習（CPU・numpy、coarse-to-fine）。
+→ <a href="stage3/index.html">触れるデモ（学習済みスプラットを回せる）</a></p>
+<img class="shot" src="shots/stage3_fix_compare.png">
+<p>左から: 入力（正面） / 学習後の描画（正面） / 学習後の描画（30°） / 学習後の描画（側面）。正面・30°では目とツノが判別できる。</p></div>
+
+<h2>まとめ：何が違うのか</h2>
+<ul>
+<li>段階1：画像同士を混ぜる。幾何ゼロ → 視差ゼロ、二重像。</li>
+<li>段階2：既知の幾何（地面平面）に再投影。仮定が当たる場所だけ正確。</li>
+<li>段階3：表現そのものを学習で獲得。仮定なしに物体も回るが、学習コストと規模の壁がある。</li>
+</ul>
+</div></body></html>

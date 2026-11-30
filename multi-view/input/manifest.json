@@ -1,0 +1,66 @@
+[
+ {
+  "file": "v00.png",
+  "yaw_deg": 0.0
+ },
+ {
+  "file": "v01.png",
+  "yaw_deg": 22.5
+ },
+ {
+  "file": "v02.png",
+  "yaw_deg": 45.0
+ },
+ {
+  "file": "v03.png",
+  "yaw_deg": 67.5
+ },
+ {
+  "file": "v04.png",
+  "yaw_deg": 90.0
+ },
+ {
+  "file": "v05.png",
+  "yaw_deg": 112.5
+ },
+ {
+  "file": "v06.png",
+  "yaw_deg": 135.0
+ },
+ {
+  "file": "v07.png",
+  "yaw_deg": 157.5
+ },
+ {
+  "file": "v08.png",
+  "yaw_deg": 180.0
+ },
+ {
+  "file": "v09.png",
+  "yaw_deg": 202.5
+ },
+ {
+  "file": "v10.png",
+  "yaw_deg": 225.0
+ },
+ {
+  "file": "v11.png",
+  "yaw_deg": 247.5
+ },
+ {
+  "file": "v12.png",
+  "yaw_deg": 270.0
+ },
+ {
+  "file": "v13.png",
+  "yaw_deg": 292.5
+ },
+ {
+  "file": "v14.png",
+  "yaw_deg": 315.0
+ },
+ {
+  "file": "v15.png",
+  "yaw_deg": 337.5
+ }
+]

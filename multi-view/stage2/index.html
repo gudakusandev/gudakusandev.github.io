@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>段階2 幾何再投影（アラウンドビュー式）| 学習編</title>
+<style>body{font-family:system-ui,sans-serif;background:#101623;color:#eef2f7;margin:0;padding:20px 14px}
+.wrap{max-width:640px;margin:0 auto}h1{font-size:19px}p{color:#9fb0c3;font-size:13px;line-height:1.7}
+canvas{display:block;margin:12px auto;background:#f8f6fb;border-radius:10px}
+.cams{display:flex;gap:6px;justify-content:center;flex-wrap:wrap}.cams img{width:140px;border-radius:6px}
+input[type=range]{width:100%}.val{color:#ffd94d;font-weight:700}a{color:#ffd94d}</style></head>
+<body><div class="wrap">
+<h1>段階2 ― 幾何再投影（アラウンドビュー式）</h1>
+<p>チェッカー床の上にキャラを置き、4台の仮想カメラで撮る。出力の俯瞰ビューの各画素は
+「地面の1点」として、4カメラへ再投影して画素を持ってきて平均する（ホモグラフィ合成）。
+<b>地面は幾何の仮定（平面）が当たるので正確に繋がる</b>が、地面から立ち上がったキャラは
+仮定の外なので、放射状に伸びたゴーストとして床に貼り付く。車のアラウンドビューで
+立体物が歪むのとまったく同じ理由。</p>
+<div class="cams"><img src="cam_0.png"><img src="cam_1.png"><img src="cam_2.png"><img src="cam_3.png"></div>
+<canvas id="cv" width="288" height="288"></canvas>
+<p>俯瞰ビューの回転: <span class="val" id="val">0°</span></p>
+<input type="range" id="yaw" min="0" max="360" step="1" value="0">
+<p><a href="../index.html">← 比較ページへ</a></p>
+<script>
+const CAMS=[[0,1.7,4.8],[4.8,1.7,0],[0,1.7,-4.8],[-4.8,1.7,0]], CENTER=[0,0.7,0], FOV=55, W=384, H=288, S=288, EXT=5;
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{const l=Math.hypot(...a);return a.map(v=>v/l);};
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const bases=CAMS.map(c=>{const f=norm(sub(CENTER,c));const r=norm(cross(f,[0,1,0]));const u=cross(r,f);return{f,r,u};});
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const srcs=[];
+let loaded=0;
+CAMS.forEach((c,i)=>{
+  const img=new Image(); img.onload=()=>{const oc=document.createElement('canvas');oc.width=W;oc.height=H;
+    const octx=oc.getContext('2d',{willReadFrequently:true});octx.drawImage(img,0,0);
+    srcs[i]=octx.getImageData(0,0,W,H).data; if(++loaded===4) draw(0);};
+  img.src='cam_'+i+'.png';
+});
+function draw(yawDeg){
+  const out=ctx.createImageData(S,S), o=out.data, t=yawDeg*Math.PI/180, ct=Math.cos(t), st=Math.sin(t);
+  const f=1/Math.tan(FOV*Math.PI/360);
+  for(let py=0;py<S;py++)for(let px=0;px<S;px++){
+    const X=(px/(S-1)*2-1)*EXT, Z=(py/(S-1)*2-1)*EXT;
+    const P=[X*ct-Z*st,0,X*st+Z*ct];
+    let r=248,g=246,b=251,cnt=0,sr=0,sg=0,sb=0;
+    for(let ci=0;ci<4;ci++){
+      const rel=sub(P,CAMS[ci]), bs=bases[ci];
+      const x=dot(rel,bs.r), y=dot(rel,bs.u), z=dot(rel,bs.f);
+      if(z<=0.2) continue;
+      const sx=(x*f/z)*(W/2)+W/2, sy=H/2-(y*f/z)*(W/2);
+      if(sx<0||sx>=W-1||sy<0||sy>=H-1) continue;
+      const xi=sx|0, yi=sy|0, fx=sx-xi, fy=sy-yi, d=srcs[ci];
+      for(let ch=0;ch<3;ch++){
+        const i00=(yi*W+xi)*4+ch,i10=i00+4,i01=i00+W*4,i11=i01+4;
+        const v=d[i00]*(1-fx)*(1-fy)+d[i10]*fx*(1-fy)+d[i01]*(1-fx)*fy+d[i11]*fx*fy;
+        if(ch===0)sr+=v; else if(ch===1)sg+=v; else sb+=v;
+      }
+      cnt++;
+    }
+    if(cnt){r=sr/cnt;g=sg/cnt;b=sb/cnt;}
+    const k=(py*S+px)*4; o[k]=r;o[k+1]=g;o[k+2]=b;o[k+3]=255;
+  }
+  ctx.putImageData(out,0,0);
+  document.getElementById('val').textContent=yawDeg+'°';
+}
+const sl=document.getElementById('yaw');
+sl.addEventListener('input',()=>draw(+sl.value));
+</script></div></body></html>

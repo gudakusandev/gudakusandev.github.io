@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>段階3 学習（簡易3DGS）| 学習編</title>
+<style>body{font-family:system-ui,sans-serif;background:#101623;color:#eef2f7;margin:0;padding:20px 14px}
+.wrap{max-width:640px;margin:0 auto}h1{font-size:19px}p{color:#9fb0c3;font-size:13px;line-height:1.7}
+canvas{display:block;margin:12px auto;background:#f8f6fb;border-radius:10px;touch-action:none;cursor:grab}
+button{background:#ffd94d;border:0;border-radius:8px;padding:7px 14px;font-weight:700;cursor:pointer}
+.val{color:#ffd94d;font-weight:700}a{color:#ffd94d}</style></head>
+<body><div class="wrap">
+<h1>段階3 ― 学習（簡易 3D Gaussian Splatting）</h1>
+<p>入力画像16視点から、1,720個の3Dガウシアン（位置・共分散・色・不透明度）を
+numpy の自前勾配＋Adam で最適化した結果（64×64→96×96 の coarse-to-fine、CPUのみ）。
+描画は本家と同じく、共分散を Σ' = J R Σ Rᵀ Jᵀ で投影し、奥行き順にα合成している。
+ドラッグで回せる。学習に使っていない中間角度でも破綻しない＝「回せる表現」を
+画像から作れた、ということ。</p>
+<canvas id="cv" width="420" height="420"></canvas>
+<p>yaw: <span class="val" id="val">0°</span>　<button id="auto">自動回転</button></p>
+<p>学習曲線（16視点の評価MSE: 0.0069 → 0.0028）:</p>
+<img src="loss.png" style="max-width:100%;border-radius:10px;background:#fff">
+<p><a href="../index.html">← 比較ページへ</a></p>
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const CENTER=[0,1.30,0], FOV=30;
+let splats=null, yaw=0, pitch=2.6, auto=true, dragging=false, lastX=0;
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{const l=Math.hypot(...a);return a.map(v=>v/l);};
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+fetch('splats.json').then(r=>r.json()).then(j=>{splats=j;requestAnimationFrame(frame);});
+function draw(){
+  if(!splats) return;
+  const W=cv.width,H=cv.height;
+  ctx.fillStyle='rgb(248,246,251)'; ctx.fillRect(0,0,W,H);
+  const t=yaw*Math.PI/180;
+  const cam=[5.4*Math.sin(t),pitch,5.4*Math.cos(t)];
+  const f=norm(sub(CENTER,cam)), r=norm(cross(f,[0,1,0])), u=cross(r,f);
+  const fpx=(1/Math.tan(FOV*Math.PI/360))*(W/2);
+  const items=[];
+  for(const g of splats.gaussians){
+    const rel=sub(g.mu,cam);
+    const pc=[dot(rel,r),dot(rel,u),dot(rel,f)];
+    if(pc[2]<0.5) continue;
+    // Sigma in world -> cam frame: rows of R are r,u,f
+    const c=g.cov, S=[[c[0],c[1],c[2]],[c[1],c[3],c[4]],[c[2],c[4],c[5]]];
+    const R=[r,u,f];
+    const Sc=[[0,0,0],[0,0,0],[0,0,0]];
+    for(let i=0;i<3;i++)for(let j=0;j<3;j++){let s=0;for(let a=0;a<3;a++)for(let b=0;b<3;b++)s+=R[i][a]*S[a][b]*R[j][b];Sc[i][j]=s;}
+    const J=[[fpx/pc[2],0,-fpx*pc[0]/(pc[2]*pc[2])],[0,fpx/pc[2],-fpx*pc[1]/(pc[2]*pc[2])]];
+    const S2=[[0,0],[0,0]];
+    for(let i=0;i<2;i++)for(let j=0;j<2;j++){let s=0;for(let a=0;a<3;a++)for(let b=0;b<3;b++)s+=J[i][a]*Sc[a][b]*J[j][b];S2[i][j]=s;}
+    S2[0][0]+=0.35; S2[1][1]+=0.35;
+    const mx=fpx*pc[0]/pc[2]+W/2, my=H/2-fpx*pc[1]/pc[2];
+    items.push({z:pc[2],mx,my,S2,g});
+  }
+  items.sort((a,b)=>b.z-a.z);
+  for(const it of items){
+    const {S2,g}=it;
+    const tr=S2[0][0]+S2[1][1], det=S2[0][0]*S2[1][1]-S2[0][1]*S2[1][0];
+    const disc=Math.max(0,tr*tr/4-det), sq=Math.sqrt(disc);
+    const l1=tr/2+sq, l2=Math.max(tr/2-sq,0.01);
+    const ang=Math.atan2(S2[0][1], l1-S2[1][1]);
+    const col=`${Math.round(g.color[0]*255)},${Math.round(g.color[1]*255)},${Math.round(g.color[2]*255)}`;
+    for(const [k,a] of [[3,0.30],[1.6,0.45]]){
+      ctx.beginPath();
+      ctx.ellipse(it.mx,it.my, k*Math.sqrt(l1), k*Math.sqrt(l2), ang, 0, Math.PI*2);
+      ctx.fillStyle=`rgba(${col},${(g.opacity*a).toFixed(3)})`;
+      ctx.fill();
+    }
+  }
+  document.getElementById('val').textContent=((yaw%360+360)%360).toFixed(0)+'°';
+}
+function frame(){ if(auto&&!dragging) yaw=(yaw+0.6)%360; draw(); requestAnimationFrame(frame); }
+cv.addEventListener('pointerdown',e=>{dragging=true;lastX=e.clientX;cv.setPointerCapture(e.pointerId);});
+cv.addEventListener('pointermove',e=>{if(dragging){yaw+=(e.clientX-lastX)*0.4;lastX=e.clientX;}});
+cv.addEventListener('pointerup',()=>dragging=false);
+document.getElementById('auto').addEventListener('click',e=>{auto=!auto;e.target.textContent=auto?'自動回転中':'自動回転';});
+</script></div></body></html>
