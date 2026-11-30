@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>IKで歩くまる ― 二足の手続き歩行</title>
+<style>
+  :root{color-scheme:dark}
+  html,body{margin:0;padding:0;height:100%;background:#0b1026;overflow:hidden}
+  body{font-family:system-ui,-apple-system,"Hiragino Sans",sans-serif;color:#eef2f7}
+  #cv{display:block;width:100vw;height:100vh;touch-action:none}
+  .hud{position:fixed;left:14px;top:12px;z-index:5;pointer-events:none}
+  .hud h1{font-size:15px;margin:0 0 2px;font-weight:600;letter-spacing:.02em}
+  .hud p{margin:0;font-size:11.5px;color:#9fb0c3;line-height:1.6}
+  .panel{position:fixed;right:12px;top:12px;z-index:6;display:flex;gap:8px}
+  .panel button{pointer-events:auto;background:#171f30;color:#eef2f7;border:1px solid #2a3752;
+    border-radius:999px;padding:7px 14px;font-size:12.5px;cursor:pointer}
+  .panel button.on{background:#ffd94d;color:#191c26;border-color:#ffd94d;font-weight:600}
+  .hint{position:fixed;left:14px;bottom:12px;z-index:5;font-size:11.5px;color:#7e93ad;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div class="hud">
+  <h1>IKで歩くまる（二足版）</h1>
+  <p>キーフレームなし。2ボーンIK＋着地点の手続き生成だけで歩く、被験体「まる」。</p>
+</div>
+<div class="panel">
+  <button id="skelBtn" type="button">骨格表示</button>
+</div>
+<div class="hint">近づくと寄ってくる／タップすると驚いて逃げる</div>
+
+<script>
+'use strict';
+/* ============================================================
+   IK Maru — procedural BIPED (remake of the quadruped ik-creature)
+   - 2-bone analytic IK legs AND arms
+   - procedural stepping: each foot has a predicted "home" foothold;
+     when it drifts too far it steps in an arc. One foot steps at a
+     time; the other is the support.
+   - balance: torso lean = slope tilt + speed lean + step sway;
+     the head counter-leans to stay (mostly) upright.
+   - behaviours ported from the quadruped: wander / seek pointer /
+     startle (jump + dash away), blink, eye tracking.
+   ============================================================ */
+
+/* ---------------- tunable parameters (appearance included) ---------------- */
+const PARAMS = {
+  colors: {
+    skin:     '#f4faee',   // head / body base (pale green-white)
+    skinShade:'#c4e5b6',   // lower body shading
+    skinFar:  '#a9d199',   // far-side limbs
+    cheek:    '#ffb8ad',   // maru.js cheek
+    ink:      '#2a2128',   // maru.js ink (eyes / outlines)
+    horn:     '#fff3d6'    // single horn
+  },
+  legL1: 38, legL2: 38,     // thigh / shin (total 76 vs hipH 62: knees stay bent)
+  hipH: 62,                  // hip height above the support foot
+  torsoLen: 46,              // hip -> neck
+  headR: 33,                 // big round head
+  hornLen: 25, hornTilt: 0.22,
+  armL1: 21, armL2: 19       // upper arm / forearm (short arms)
+};
+
+const VW = 1280, VH = 720;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let DPR = 1, viewScale = 1, viewOX = 0, viewOY = 0;
+
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  cv.width  = Math.floor(window.innerWidth  * DPR);
+  cv.height = Math.floor(window.innerHeight * DPR);
+  viewScale = Math.min(cv.width / VW, cv.height / VH);
+  viewOX = (cv.width  - VW * viewScale) / 2;
+  viewOY = (cv.height - VH * viewScale) / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* seeded RNG so decorations (and screenshots) are reproducible */
+let _seed = 20261130;
+function rnd(){ _seed = (_seed * 1103515245 + 12345) & 0x7fffffff; return _seed / 0x7fffffff; }
+
+/* ---------------- terrain (same stepped world as the quadruped) ---------------- */
+const BLOCKS = [
+  { x0: 168, x1: 336, top: 486 },
+  { x0: 884, x1: 1064, top: 452 },
+  { x0: 1120, x1: 1210, top: 540 }
+];
+function baseGround(x){
+  return 566
+    + Math.sin(x * 0.0040) * 26
+    + Math.sin(x * 0.0113 + 1.7) * 10
+    + Math.sin(x * 0.0270 + 0.4) * 4;
+}
+function groundY(x){
+  let y = baseGround(x);
+  for (const b of BLOCKS){
+    if (x >= b.x0 && x <= b.x1 && b.top < y) y = b.top;
+  }
+  return y;
+}
+
+/* decorations (precomputed, seeded) */
+const stars = [];
+for (let i = 0; i < 110; i++) stars.push({ x: rnd()*VW, y: rnd()*300, r: rnd()*1.4+0.4, p: rnd()*6.28 });
+const tufts = [];
+for (let x = 14; x < VW; x += 18 + rnd()*26) tufts.push({ x, s: 0.7 + rnd()*0.7, p: rnd()*6.28 });
+const speckles = [];
+for (let i = 0; i < 130; i++){ const x = rnd()*VW; speckles.push({ x, dy: 8 + rnd()*70, r: 1 + rnd()*2.2 }); }
+
+/* ---------------- creature ---------------- */
+const creature = {
+  x: 620, y: groundY(620) - PARAMS.hipH,
+  vx: 0, vy: 0,
+  facing: 1,
+  lean: 0,              // torso lean (rad, + = toward facing)
+  walkPhase: 0,
+  airborne: false,
+  mode: 'wander',       // wander | seek | dash
+  modeT: 2.0,
+  idleLook: 0,
+  blink: 0, blinkT: 2.4,
+  startleCool: 0,
+  surpriseT: 0,         // >0: wide eyes + arms up
+  neckX: 0, neckY: 0, headX: 0, headY: 0, headLean: 0
+};
+
+/* legs: near / far. stagger offsets the idle stance front/back. */
+function makeLeg(side){
+  const stagger = side === 'near' ? 9 : -9;
+  const fx = creature.x + stagger, fy = groundY(fx);
+  return {
+    side, stagger,
+    hipOff: side === 'near' ? 4 : -4,   // hip attachment along facing axis
+    fx, fy,
+    stepping: false, stepT: 0, stepDur: 0.2,
+    fromX: fx, fromY: fy, toX: fx, toY: fy, stepH: 14,
+    homeX: fx, homeY: fy,
+    hipX: creature.x, hipY: creature.y, kneeX: fx, kneeY: fy - 30
+  };
+}
+const legs = [ makeLeg('far'), makeLeg('near') ];
+
+/* arms: hand targets are procedural (pendulum swing / startle raise),
+   then solved with the same 2-bone IK. bend: elbows point backward. */
+function makeArm(side){
+  return { side, hx: 0, hy: 0, ex: 0, ey: 0, shX: 0, shY: 0 };
+}
+const arms = [ makeArm('far'), makeArm('near') ];
+
+/* pointer */
+const pointer = { x: -9999, y: -9999, active: false, down: false };
+
+function toVirtual(e){
+  const r = cv.getBoundingClientRect();
+  const cx = (e.clientX - r.left) * DPR, cy = (e.clientY - r.top) * DPR;
+  return { x: (cx - viewOX) / viewScale, y: (cy - viewOY) / viewScale };
+}
+cv.addEventListener('pointermove', e => { const p = toVirtual(e); pointer.x = p.x; pointer.y = p.y; pointer.active = true; });
+cv.addEventListener('pointerdown', e => {
+  const p = toVirtual(e); pointer.x = p.x; pointer.y = p.y; pointer.active = true; pointer.down = true;
+  startle(p.x, p.y);
+});
+window.addEventListener('pointerup', () => { pointer.down = false; });
+cv.addEventListener('pointerleave', () => { pointer.active = false; });
+
+function startle(px, py){
+  if (creature.startleCool > 0) return;
+  const d = Math.hypot(px - creature.x, py - creature.y);
+  if (d > 300) return;
+  creature.startleCool = 0.9;
+  creature.surpriseT = 0.85;
+  creature.airborne = true;
+  creature.vy = -540;
+  creature.vx = (px < creature.x ? 1 : -1) * 190;   // hop away from the tap
+  creature.facing = (px < creature.x) ? 1 : -1;     // dash away from the tap
+  creature.mode = 'dash';
+  creature.modeT = 1.1;
+}
+
+/* ---------------- 2-bone IK (same solver shape as the quadruped) ---------------- */
+function solveIK(hx, hy, fx, fy, L1, L2, bendSign){
+  let dx = fx - hx, dy = fy - hy;
+  let d = Math.hypot(dx, dy);
+  const maxD = (L1 + L2) * 0.999, minD = Math.abs(L1 - L2) + 1.5;
+  if (d > maxD){ dx *= maxD / d; dy *= maxD / d; d = maxD; }
+  else if (d < minD){ const s = minD / Math.max(d, 1e-4); dx *= s; dy *= s; d = minD; }
+  fx = hx + dx; fy = hy + dy;
+  const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
+  const ux = dx / d, uy = dy / d;
+  const kx = hx + ux * a + (-uy) * h * bendSign;
+  const ky = hy + uy * a + ( ux) * h * bendSign;
+  return { kx, ky, fx, fy };
+}
+
+/* torso axis: lean rotates the up-axis toward the facing direction */
+function torsoAxis(){
+  const a = creature.lean * creature.facing;
+  return { x: Math.sin(a), y: -Math.cos(a) };   // mostly up, tilted by lean
+}
+function hipPos(leg){
+  const ax = torsoAxis();
+  // hips sit slightly along the ground-facing axis from the body centre
+  return { x: creature.x + leg.hipOff * creature.facing, y: creature.y + 2 };
+}
+function neckPos(){
+  const ax = torsoAxis();
+  return { x: creature.x + ax.x * PARAMS.torsoLen, y: creature.y + ax.y * PARAMS.torsoLen };
+}
+
+/* ---------------- simulation ---------------- */
+let simTime = 0;
+function step(dt){
+  simTime += dt;
+  const C = creature, P = PARAMS;
+  C.startleCool = Math.max(0, C.startleCool - dt);
+  C.surpriseT = Math.max(0, C.surpriseT - dt);
+  C.blinkT -= dt;
+  if (C.blinkT < -0.12) C.blinkT = 1.6 + rnd() * 2.6;
+  C.blink = C.blinkT < 0 ? 1 : 0;
+
+  /* --- behaviour (ported from the quadruped) --- */
+  C.modeT -= dt;
+  const pdx = pointer.x - C.x, pdy = pointer.y - C.y;
+  const pDist = Math.hypot(pdx, pdy);
+  let targetSpeed = 0;
+  if (C.mode === 'dash'){
+    targetSpeed = C.facing * 290;
+    if (C.modeT <= 0){ C.mode = 'wander'; C.modeT = 1 + rnd() * 2; }
+  } else if (pointer.active && pDist < 300 && pDist > 52){
+    C.mode = 'seek';
+    C.facing = pdx >= 0 ? 1 : -1;
+    targetSpeed = C.facing * Math.min(145, 38 + pDist * 0.55);
+  } else {
+    if (C.mode !== 'wander'){ C.mode = 'wander'; C.modeT = 1 + rnd() * 2.5; }
+    if (C.modeT <= 0){
+      C.modeT = 1.4 + rnd() * 2.8;
+      C.idleLook = rnd();
+      if (rnd() < 0.3) C.facing = -C.facing;
+    }
+    targetSpeed = (C.idleLook < 0.62) ? C.facing * 72 : 0;
+  }
+  if (C.x < 90 && C.facing < 0){ C.facing = 1; if (C.mode === 'wander') targetSpeed = 72; }
+  if (C.x > VW - 90 && C.facing > 0){ C.facing = -1; if (C.mode === 'wander') targetSpeed = -72; }
+
+  const accel = C.airborne ? 1.4 : 7.5;
+  C.vx += (targetSpeed - C.vx) * Math.min(1, accel * dt);
+  C.x += C.vx * dt;
+  C.x = Math.max(50, Math.min(VW - 50, C.x));
+  const speedN = Math.min(1, Math.abs(C.vx) / 130);
+  C.walkPhase += dt * (2.4 + Math.abs(C.vx) * 0.06);
+
+  /* --- footholds --- */
+  for (const leg of legs){
+    const hip = hipPos(leg);
+    leg.hipX = hip.x; leg.hipY = hip.y;
+    const strideBias = Math.abs(C.vx) > 12 ? 5 * C.facing : leg.stagger * C.facing;
+    leg.homeX = hip.x + C.vx * 0.17 + strideBias;
+    leg.homeY = groundY(leg.homeX);
+  }
+
+  /* --- body height from the support foot/feet --- */
+  const steppingLeg = legs.find(l => l.stepping);
+  const planted = legs.filter(l => !l.stepping);
+  let supportY;
+  if (C.airborne) supportY = null;
+  else if (planted.length) supportY = planted.reduce((s, l) => s + l.fy, 0) / planted.length;
+  else supportY = (legs[0].fy + legs[1].fy) / 2;
+  const bob = Math.sin(C.walkPhase * 2) * 2.2 * speedN - (steppingLeg ? 1.5 : 0);
+  if (C.airborne){
+    C.vy += 1650 * dt;
+    C.y += C.vy * dt;
+    const landY = groundY(C.x) - P.hipH;
+    if (C.y >= landY && C.vy > 0){ C.y = landY; C.vy = 0; C.airborne = false; }
+  } else {
+    const restY = supportY - P.hipH + bob;
+    C.y += (restY - C.y) * Math.min(1, 11 * dt);
+  }
+
+  /* --- balance: torso lean = slope + speed + step sway (+ startle recoil) --- */
+  const fGY = groundY(C.x + 46 * C.facing), bGY = groundY(C.x - 46 * C.facing);
+  // in "forward is +" terms: uphill (ground ahead higher => fGY smaller) leans forward
+  const slopeFwd = Math.max(-0.3, Math.min(0.3, Math.atan2(bGY - fGY, 92)));
+  const speedLean = Math.max(-0.16, Math.min(0.20, C.vx * C.facing * 0.0011));
+  const sway = Math.sin(C.walkPhase * 2) * 0.028 * speedN;
+  const recoil = C.surpriseT > 0 ? -0.22 * Math.min(1, C.surpriseT / 0.4) : 0;
+  const leanTarget = slopeFwd * 0.8 + speedLean + sway + recoil;
+  C.lean += (leanTarget - C.lean) * Math.min(1, 7 * dt);
+
+  /* --- neck / head (head counter-leans: keeps ~55% of torso lean out) --- */
+  const neck = neckPos();
+  C.neckX = neck.x; C.neckY = neck.y;
+  C.headLean = C.lean * 0.45;
+  const hax = { x: Math.sin(C.headLean * C.facing), y: -Math.cos(C.headLean * C.facing) };
+  C.headX = neck.x + hax.x * (P.headR * 0.82);
+  C.headY = neck.y + hax.y * (P.headR * 0.82);
+
+  /* --- legs: stepping (one at a time; the other supports) --- */
+  const anyStepping = legs.some(l => l.stepping);
+  for (const leg of legs){
+    if (leg.stepping){
+      leg.stepT += dt / leg.stepDur;
+      const t = Math.min(1, leg.stepT);
+      const ease = t * t * (3 - 2 * t);
+      leg.fx = leg.fromX + (leg.toX - leg.fromX) * ease;
+      leg.fy = leg.fromY + (leg.toY - leg.fromY) * ease - Math.sin(t * Math.PI) * leg.stepH;
+      if (t >= 1){ leg.stepping = false; leg.fx = leg.toX; leg.fy = leg.toY; }
+    } else if (C.airborne){
+      // tuck feet under the body while jumping
+      const tx = leg.hipX + leg.stagger * C.facing * 0.6, ty = leg.hipY + 46;
+      leg.fx += (tx - leg.fx) * Math.min(1, 14 * dt);
+      leg.fy += (ty - leg.fy) * Math.min(1, 14 * dt);
+    } else if (!anyStepping || legs.every(l => !l.stepping)){
+      const dist = Math.hypot(leg.homeX - leg.fx, leg.homeY - leg.fy);
+      const thresh = 20 + speedN * 13;
+      const hipDist = Math.hypot(leg.fx - leg.hipX, leg.fy - leg.hipY);
+      const emergency = hipDist > (P.legL1 + P.legL2) * 0.97 || dist > thresh * 2.2;
+      const otherStepping = legs.some(l => l !== leg && l.stepping);
+      if ((dist > thresh || emergency) && (!otherStepping || emergency)){
+        leg.stepping = true;
+        leg.stepT = 0;
+        leg.fromX = leg.fx; leg.fromY = leg.fy;
+        leg.toX = leg.homeX; leg.toY = leg.homeY;
+        leg.stepDur = Math.max(0.10, Math.min(0.26, dist / 620));
+        leg.stepH = 10 + dist * 0.32;
+      }
+    }
+    const ik = solveIK(leg.hipX, leg.hipY, leg.fx, leg.fy, P.legL1, P.legL2, C.facing);
+    leg.kneeX = ik.kx; leg.kneeY = ik.ky;
+    leg.fx = ik.fx; leg.fy = ik.fy;
+    const gy2 = groundY(leg.fx);
+    if (leg.fy > gy2) leg.fy = gy2;
+  }
+
+  /* --- arms: pendulum swing opposite the same-side leg; flail when startled --- */
+  const ax = torsoAxis();
+  for (const arm of arms){
+    arm.shX = C.x + ax.x * (P.torsoLen * 0.80) + (arm.side === 'near' ? 3 : -3) * C.facing;
+    arm.shY = C.y + ax.y * (P.torsoLen * 0.80) + 4;
+    let tx, ty;
+    if (C.surpriseT > 0 || C.airborne){
+      // hands up beside the head
+      tx = arm.shX + C.facing * (arm.side === 'near' ? 14 : 6);
+      ty = arm.shY - 26;
+    } else {
+      const phase = C.walkPhase + (arm.side === 'near' ? 0 : Math.PI);
+      const swing = Math.sin(phase) * 11 * speedN;
+      tx = arm.shX + C.facing * (5 + swing) ;
+      ty = arm.shY + 24 + Math.cos(phase) * 2.5 * speedN;
+    }
+    const ik = solveIK(arm.shX, arm.shY, tx, ty, P.armL1, P.armL2, -C.facing);
+    arm.ex = ik.kx; arm.ey = ik.ky; arm.hx = ik.fx; arm.hy = ik.fy;
+  }
+}
+
+/* ---------------- drawing ---------------- */
+let showSkeleton = false;
+const skelBtn = document.getElementById('skelBtn');
+if (skelBtn && skelBtn.addEventListener) skelBtn.addEventListener('click', () => {
+  showSkeleton = !showSkeleton;
+  skelBtn.classList.toggle('on', showSkeleton);
+});
+
+function draw(){
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0b1026';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(viewScale, 0, 0, viewScale, viewOX, viewOY);
+
+  const sky = ctx.createLinearGradient(0, 0, 0, VH);
+  sky.addColorStop(0, '#0b1026'); sky.addColorStop(0.55, '#14224c'); sky.addColorStop(1, '#1d2f57');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, VW, VH);
+  for (const st of stars){
+    ctx.globalAlpha = 0.35 + 0.3 * (0.5 + 0.5 * Math.sin(simTime * 1.3 + st.p));
+    ctx.fillStyle = '#cfe0ff';
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#f4ecd2';
+  ctx.beginPath(); ctx.arc(1150, 96, 30, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = 'rgba(244,236,210,0.13)';
+  ctx.beginPath(); ctx.arc(1150, 96, 52, 0, 6.2832); ctx.fill();
+
+  drawHillLayer(0.25, '#16264e', 415, 46, 0.0035);
+  drawHillLayer(0.45, '#101d3d', 468, 38, 0.0052);
+
+  drawGround();
+  drawTufts();
+
+  /* maru: far arm, far leg, torso, head, near leg, near arm */
+  drawArm(arms[0], true);
+  drawLeg(legs[0], true);
+  drawTorso();
+  drawHead();
+  drawLeg(legs[1], false);
+  drawArm(arms[1], false);
+
+  if (showSkeleton) drawSkeleton();
+}
+
+function drawHillLayer(par, color, baseY, amp, freq){
+  const off = -creature.x * par * 0.22;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, VH);
+  for (let x = 0; x <= VW; x += 16){
+    ctx.lineTo(x, baseY + Math.sin((x + off) * freq) * amp + Math.sin((x + off) * freq * 2.7 + 2) * amp * 0.35);
+  }
+  ctx.lineTo(VW, VH); ctx.closePath(); ctx.fill();
+}
+
+function drawGround(){
+  const g = ctx.createLinearGradient(0, 430, 0, VH);
+  g.addColorStop(0, '#54603a'); g.addColorStop(0.12, '#4a3a26'); g.addColorStop(1, '#2c2015');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, VH);
+  for (let x = 0; x <= VW; x += 8) ctx.lineTo(x, groundY(x));
+  ctx.lineTo(VW, VH); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#57a05e'; ctx.lineWidth = 5; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (let x = 0; x <= VW; x += 8){ const y = groundY(x); if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(140,220,140,0.5)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= VW; x += 8){ const y = groundY(x) - 3; if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  for (const sp of speckles){
+    const gy = groundY(sp.x);
+    if (gy + sp.dy < VH){ ctx.beginPath(); ctx.arc(sp.x, gy + sp.dy, sp.r, 0, 6.2832); ctx.fill(); }
+  }
+}
+
+function drawTufts(){
+  ctx.strokeStyle = '#63b06a'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+  for (const t of tufts){
+    const gy = groundY(t.x);
+    const sway = Math.sin(simTime * 1.7 + t.p) * 2.2;
+    for (let b = -1; b <= 1; b++){
+      ctx.beginPath();
+      ctx.moveTo(t.x + b * 3, gy - 1);
+      ctx.quadraticCurveTo(t.x + b * 4 + sway * 0.4, gy - 8 * t.s, t.x + b * 5 + sway, gy - 13 * t.s);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawLeg(leg, far){
+  const P = PARAMS, col = far ? P.colors.skinFar : P.colors.skinShade;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = col; ctx.lineWidth = far ? 11 : 12;
+  ctx.beginPath(); ctx.moveTo(leg.hipX, leg.hipY); ctx.lineTo(leg.kneeX, leg.kneeY); ctx.stroke();
+  ctx.lineWidth = far ? 9 : 10;
+  ctx.beginPath(); ctx.moveTo(leg.kneeX, leg.kneeY); ctx.lineTo(leg.fx, leg.fy); ctx.stroke();
+  /* rounded foot, pointing forward */
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.ellipse(leg.fx + creature.facing * 4, leg.fy - 2.5, 9, 5, 0, 0, 6.2832);
+  ctx.fill();
+}
+
+function drawArm(arm, far){
+  const P = PARAMS, col = far ? P.colors.skinFar : P.colors.skin;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = col; ctx.lineWidth = far ? 8 : 9;
+  ctx.beginPath(); ctx.moveTo(arm.shX, arm.shY); ctx.lineTo(arm.ex, arm.ey); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(arm.ex, arm.ey); ctx.lineTo(arm.hx, arm.hy); ctx.stroke();
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.arc(arm.hx, arm.hy, far ? 4.4 : 5, 0, 6.2832); ctx.fill();
+}
+
+function drawTorso(){
+  const C = creature, P = PARAMS;
+  const ax = torsoAxis();
+  const neck = { x: C.neckX, y: C.neckY };
+  /* plump torso: a thick rounded segment hip -> neck, slightly pear-shaped */
+  const grad = ctx.createLinearGradient(C.x, C.y - 10, C.x, C.y + 26);
+  grad.addColorStop(0, P.colors.skin); grad.addColorStop(1, P.colors.skinShade);
+  ctx.strokeStyle = grad; ctx.lineCap = 'round';
+  ctx.lineWidth = 48;
+  ctx.beginPath(); ctx.moveTo(C.x, C.y + 6); ctx.lineTo(neck.x, neck.y + 8); ctx.stroke();
+  /* belly highlight */
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  const bx = C.x + ax.x * 16 + C.facing * 6, by = C.y + ax.y * 16 + 10;
+  ctx.beginPath(); ctx.ellipse(bx, by, 13, 16, C.lean * C.facing, 0, 6.2832); ctx.fill();
+}
+
+function drawHead(){
+  const C = creature, P = PARAMS;
+  const hx = C.headX, hy = C.headY, R = P.headR;
+  const f = C.facing;
+
+  /* single horn: tapered, leaning slightly forward (maru.js hornTilt) */
+  const tiltA = (C.headLean + P.hornTilt) * f;
+  const baseX = hx - Math.sin(C.headLean * f) * R * 0.15, baseY = hy - R * 0.88;
+  const tipX = baseX + Math.sin(tiltA) * P.hornLen, tipY = baseY - Math.cos(tiltA) * P.hornLen;
+  const perp = { x: Math.cos(tiltA), y: Math.sin(tiltA) };
+  ctx.fillStyle = P.colors.horn;
+  ctx.strokeStyle = P.colors.ink; ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(baseX - perp.x * 6.5, baseY - perp.y * 6.5);
+  ctx.quadraticCurveTo(baseX - perp.x * 3 + Math.sin(tiltA) * P.hornLen * 0.5,
+                       baseY - perp.y * 3 - Math.cos(tiltA) * P.hornLen * 0.5, tipX, tipY);
+  ctx.quadraticCurveTo(baseX + perp.x * 3 + Math.sin(tiltA) * P.hornLen * 0.5,
+                       baseY - perp.y * 3 - Math.cos(tiltA) * P.hornLen * 0.5,
+                       baseX + perp.x * 6.5, baseY + perp.y * 6.5);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  /* round head with a slight bottom bulge (maru.js bottomBulge) */
+  const grad = ctx.createLinearGradient(hx, hy - R, hx, hy + R);
+  grad.addColorStop(0, P.colors.skin); grad.addColorStop(1, P.colors.skinShade);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.ellipse(hx, hy + R * 0.06, R * 0.96, R * 1.02, 0, 0, 6.2832);
+  ctx.fill();
+
+  /* cheek (front-lower) */
+  ctx.fillStyle = P.colors.cheek;
+  ctx.globalAlpha = 0.85;
+  ctx.beginPath();
+  ctx.ellipse(hx + f * R * 0.52, hy + R * 0.34, 8.5, 6, 0, 0, 6.2832);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  /* eye: maru-style ink ellipse; wide + mouth "o" when surprised */
+  const look = pointer.active
+    ? { x: Math.max(-1, Math.min(1, (pointer.x - hx) / 90)), y: Math.max(-1, Math.min(1, (pointer.y - hy) / 90)) }
+    : { x: f * 0.6, y: 0.1 };
+  const ex = hx + f * R * 0.34 + look.x * 2.4, ey = hy - R * 0.08 + look.y * 2;
+  if (C.surpriseT > 0){
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(ex, ey, 8.6, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = P.colors.ink;
+    ctx.beginPath(); ctx.arc(ex + look.x * 2, ey + look.y * 1.6, 4.2, 0, 6.2832); ctx.fill();
+    /* small open mouth */
+    ctx.beginPath(); ctx.ellipse(hx + f * R * 0.55, hy + R * 0.30, 3.6, 4.6, 0, 0, 6.2832); ctx.fill();
+  } else {
+    ctx.fillStyle = P.colors.ink;
+    const ry = C.blink ? 0.8 : 7.2;
+    ctx.beginPath(); ctx.ellipse(ex, ey, 4.4, ry, 0, 0, 6.2832); ctx.fill();
+    if (!C.blink){
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(ex + 1.2, ey - 2.4, 1.3, 0, 6.2832); ctx.fill();
+    }
+  }
+}
+
+function drawSkeleton(){
+  ctx.save();
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = 'rgba(120,200,255,0.55)';
+  ctx.beginPath();
+  for (let x = 0; x <= VW; x += 8){ const y = groundY(x); if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.stroke();
+  const P = PARAMS;
+  for (const leg of legs){
+    if (leg.stepping){
+      ctx.strokeStyle = 'rgba(255,217,77,0.6)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      for (let t = 0; t <= 1.001; t += 0.1){
+        const x = leg.fromX + (leg.toX - leg.fromX) * t;
+        const y = leg.fromY + (leg.toY - leg.fromY) * t - Math.sin(t * Math.PI) * leg.stepH;
+        if (t === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    ctx.strokeStyle = '#ffd94d';
+    ctx.beginPath();
+    ctx.moveTo(leg.hipX, leg.hipY); ctx.lineTo(leg.kneeX, leg.kneeY); ctx.lineTo(leg.fx, leg.fy);
+    ctx.stroke();
+    ctx.strokeStyle = '#ff7b7b';
+    ctx.beginPath();
+    ctx.moveTo(leg.homeX - 6, leg.homeY); ctx.lineTo(leg.homeX + 6, leg.homeY);
+    ctx.moveTo(leg.homeX, leg.homeY - 6); ctx.lineTo(leg.homeX, leg.homeY + 6);
+    ctx.stroke();
+    ctx.fillStyle = '#ffd94d';
+    for (const p of [[leg.hipX, leg.hipY], [leg.kneeX, leg.kneeY], [leg.fx, leg.fy]]){
+      ctx.beginPath(); ctx.arc(p[0], p[1], 3.4, 0, 6.2832); ctx.fill();
+    }
+  }
+  for (const arm of arms){
+    ctx.strokeStyle = 'rgba(255,217,77,0.75)';
+    ctx.beginPath();
+    ctx.moveTo(arm.shX, arm.shY); ctx.lineTo(arm.ex, arm.ey); ctx.lineTo(arm.hx, arm.hy);
+    ctx.stroke();
+    ctx.fillStyle = '#ffd94d';
+    for (const p of [[arm.shX, arm.shY], [arm.ex, arm.ey], [arm.hx, arm.hy]]){
+      ctx.beginPath(); ctx.arc(p[0], p[1], 2.8, 0, 6.2832); ctx.fill();
+    }
+  }
+  /* spine: hip -> neck -> head centre, plus lean guide */
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+  ctx.beginPath();
+  ctx.moveTo(creature.x, creature.y); ctx.lineTo(creature.neckX, creature.neckY); ctx.lineTo(creature.headX, creature.headY);
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(creature.x, creature.y, 3.4, 0, 6.2832); ctx.fill();
+  ctx.restore();
+}
+
+/* ---------------- main loop ---------------- */
+let lastT = -1, rafId = 0;
+function frame(nowMs){
+  rafId = requestAnimationFrame(frame);
+  const now = nowMs / 1000;
+  if (lastT < 0) lastT = now;
+  let dt = Math.min(0.05, now - lastT);
+  lastT = now;
+  const n = 2;
+  for (let i = 0; i < n; i++) step(dt / n);
+  draw();
+}
+
+/* ---------------- deterministic demo modes (for screenshots) ----------------
+   ?demo=walk     : scripted pointer ahead -> mid-stride snapshot
+   ?demo=startle  : walk, then a tap nearby -> mid-jump surprise snapshot
+   ?demo=walkskel : walk snapshot with the skeleton overlay on          */
+const demo = new URLSearchParams(location.search).get('demo');
+if (demo){
+  const DT = 1 / 60;
+  const run = n => { for (let i = 0; i < n; i++){ step(DT / 2); step(DT / 2); } };
+  if (demo === 'walk' || demo === 'walkskel'){
+    pointer.active = true; pointer.x = creature.x - 250; pointer.y = groundY(creature.x - 250);
+    /* advance until a clean mid-stride frame: one foot in the air, feet apart */
+    for (let i = 0; i < 320; i++){
+      step(DT / 2); step(DT / 2);
+      const st = legs.find(l => l.stepping);
+      const sep = Math.abs(legs[0].fx - legs[1].fx);
+      if (st && st.stepT > 0.3 && st.stepT < 0.75 && sep > 22 && Math.abs(creature.vx) > 60) break;
+    }
+    if (demo === 'walkskel') showSkeleton = true;
+  } else if (demo === 'startle'){
+    pointer.active = true; pointer.x = creature.x + 240; pointer.y = groundY(creature.x + 240);
+    run(50);
+    startle(creature.x - 120, creature.y - 10);   // tap behind -> hop away, face right
+    run(13);
+  }
+  draw();
+  document.title = 'READY';
+} else {
+  rafId = requestAnimationFrame(frame);
+}
+
+/* debug/test hook */
+window.__IKM = {
+  creature, legs, arms, groundY, PARAMS,
+  stepOnce(dt){ step(dt); draw(); },
+  setPointer(x, y){ pointer.x = x; pointer.y = y; pointer.active = true; },
+  tap(x, y){ startle(x, y); },
+  state(){
+    return {
+      x: creature.x, y: creature.y, vx: creature.vx, lean: creature.lean,
+      airborne: creature.airborne, surpriseT: creature.surpriseT,
+      legs: legs.map(l => ({ fx: l.fx, fy: l.fy, stepping: l.stepping, kneeX: l.kneeX, kneeY: l.kneeY }))
+    };
+  }
+};
+</script>
+</body>
+</html>

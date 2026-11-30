@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>3D IKで歩く「まる」 ― 二足プロシージャル歩行</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1a1626;
+    font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;color:#f3ede2}
+  #app{position:fixed;inset:0}
+  canvas{display:block;touch-action:none}
+  .panel{position:fixed;left:14px;top:14px;z-index:5;max-width:min(430px,86vw);
+    background:rgba(16,14,28,.55);border:1px solid rgba(255,255,255,.14);border-radius:14px;
+    padding:12px 16px 13px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+  .panel .tag{display:inline-block;font-size:10.5px;letter-spacing:.08em;color:#ffd9a0;
+    border:1px solid rgba(255,217,160,.45);border-radius:999px;padding:2px 9px;margin-bottom:7px}
+  .panel h1{font-size:17px;margin:0 0 5px;font-weight:700}
+  .panel p{margin:0;font-size:12.5px;line-height:1.75;color:#ddd3c2}
+  .bar{position:fixed;left:14px;bottom:14px;z-index:5;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .bar button{appearance:none;border:1px solid rgba(255,255,255,.22);background:rgba(16,14,28,.6);
+    color:#f3ede2;border-radius:999px;padding:8px 15px;font-size:13px;cursor:pointer;
+    backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+  .bar button.on{background:#ffd9a0;color:#2a1e10;border-color:#ffd9a0;font-weight:700}
+  .bar .hint{font-size:11.5px;color:rgba(243,237,226,.75);background:rgba(16,14,28,.45);
+    border-radius:999px;padding:7px 12px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+  body.shot .panel, body.shot .bar{display:none}
+  #loading{position:fixed;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;
+    background:#1a1626;font-size:13.5px;color:#cbbfa9;letter-spacing:.12em}
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<div class="panel">
+  <span class="tag">Procedural Animation / 3D IK</span>
+  <h1>3D IKで歩く「まる」</h1>
+  <p>被験体キャラ「まる」が、キーフレームなしの二足歩行で夕景の小世界を巡回する。脚は2ボーンIKで解き、着地点は足場探索（一段で届く段差・傾斜・左右の脚の間隔を判定して候補から選ぶ）で決める。階段・岩場・丸太橋のコースを歩き、地面をタップするとそこへ歩いていく。胴体は maru.js のSDFモデル（脚だけIK用に差し替え）、腕の振りは頂点変形で付けている。</p>
+</div>
+
+<div class="bar">
+  <button id="skelBtn" type="button">骨格表示</button>
+  <span class="hint">ドラッグ：カメラ回転 ／ ホイール・ピンチ：ズーム ／ 地面タップ：移動先</span>
+</div>
+
+<div id="loading">読み込み中…</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./three/three.module.js",
+    "three/addons/": "./three/addons/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { createMaruCharacter } from './maru.js';
+
+document.getElementById('loading').style.display = 'none';
+
+/* 撮影モード（?shot=flat|stairs|bridge|rocks&skel=1） */
+const Q = new URLSearchParams(location.search);
+const SHOT = Q.get('shot');
+if (SHOT) document.body.classList.add('shot');
+if (Q.get('skel') === '1') window.__shotSkel = true;
+
+/* ============================================================
+   レンダラ / シーン / カメラ
+============================================================ */
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const HORIZON = new THREE.Color(0xf0a56e);
+scene.fog = new THREE.Fog(HORIZON.getHex(), 42, 125);
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth/window.innerHeight, 0.1, 400);
+
+/* ============================================================
+   ライティング（夕景）
+============================================================ */
+const SUN_DIR = new THREE.Vector3(-0.55, 0.34, -0.42).normalize();
+const sun = new THREE.DirectionalLight(0xffbe82, 3.0);
+sun.position.copy(SUN_DIR).multiplyScalar(70);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -42; sun.shadow.camera.right = 42;
+sun.shadow.camera.top = 42;   sun.shadow.camera.bottom = -42;
+sun.shadow.camera.near = 20;  sun.shadow.camera.far = 160;
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.02;
+scene.add(sun);
+scene.add(sun.target);
+
+const hemi = new THREE.HemisphereLight(0x8fa8cc, 0x5c4a38, 0.85);
+scene.add(hemi);
+const fill = new THREE.DirectionalLight(0x91a7ff, 0.35);
+fill.position.set(30, 24, 40);
+scene.add(fill);
+
+/* ============================================================
+   空（グラデーションシェーダドーム＋太陽グロー）
+============================================================ */
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    topColor:     { value: new THREE.Color(0x3d5a8a) },
+    midColor:     { value: new THREE.Color(0xc97e63) },
+    horizonColor: { value: HORIZON.clone() },
+    sunDir:       { value: SUN_DIR.clone() },
+    sunColor:     { value: new THREE.Color(0xffd9a3) }
+  },
+  vertexShader: `
+    varying vec3 vDir;
+    void main(){
+      vDir = normalize(position);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec3 vDir;
+    uniform vec3 topColor, midColor, horizonColor, sunColor;
+    uniform vec3 sunDir;
+    void main(){
+      float h = clamp(vDir.y, -1.0, 1.0);
+      vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.22, h));
+      col = mix(col, topColor, smoothstep(0.18, 0.65, h));
+      col = mix(vec3(0.23,0.20,0.27), col, smoothstep(-0.25, 0.005, h));
+      float s = max(dot(normalize(vDir), normalize(sunDir)), 0.0);
+      col += sunColor * pow(s, 220.0) * 1.4;
+      col += sunColor * pow(s, 10.0) * 0.30;
+      gl_FragColor = vec4(col, 1.0);
+    }`
+});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(220, 32, 18), skyMat));
+
+/* ============================================================
+   地形（ハイトフィールド）※元の実験からそのまま
+============================================================ */
+const WORLD_R = 32;           // 歩ける範囲の半径
+function heightAt(x, z){
+  let h = 0;
+  h += Math.sin(x*0.075 + 1.7) * Math.cos(z*0.062 + 0.4) * 1.7;
+  h += Math.sin(x*0.043 - 0.8) * Math.sin(z*0.088 + 2.1) * 1.35;
+  h += Math.sin((x + z)*0.16) * 0.35;
+  h += Math.sin(x*0.31) * Math.cos(z*0.27) * 0.16;
+  const r = Math.hypot(x, z);
+  const t = Math.max(0, r - WORLD_R);
+  h -= t * t * 0.055;                       // 縁はなだらかに沈む
+  h += Math.max(0, 10 - r) * 0.012;         // 中心はわずかに高く
+  return h;
+}
+const _n = new THREE.Vector3();
+function groundNormal(x, z, out){
+  const e = 0.55;
+  const hx = heightAt(x + e, z) - heightAt(x - e, z);
+  const hz = heightAt(x, z + e) - heightAt(x, z - e);
+  out.set(-hx/(2*e), 1, -hz/(2*e)).normalize();
+  return out;
+}
+
+/* ============================================================
+   複雑地形コース（台地・階段・段差ブロック・岩場・丸太橋）
+   接地クエリは「ベース地形＋各フィーチャーの最大値」で統合する
+============================================================ */
+const STEP_UP_MAX = 0.60;    // 一段で登れる段差
+const STEP_DOWN_MAX = 1.00;  // 一段で降りられる段差
+
+/* --- 台地と階段（階段下の地面を基準に台地の高さを決め、段差を均一にする） --- */
+const STAIR = { cx:-6, hw:1.3, steps:5, rise:0.27, depth:0.62, zEdge:-12 };
+const PLAT = { x0:-11, x1:-1, z0:-19, z1:-12, cx:-6, cz:-15.5 };
+PLAT.top = heightAt(STAIR.cx, -9.2) + STAIR.rise * STAIR.steps;
+function stairStepTop(k){ return PLAT.top - STAIR.rise * (STAIR.steps - k); }  // k=1（最下段）..5（最上段）
+function stairHeightAt(x, z){
+  if (Math.abs(x - STAIR.cx) > STAIR.hw) return -Infinity;
+  for (let k = 1; k <= STAIR.steps; k++){
+    const z0 = STAIR.zEdge + (STAIR.steps - k) * STAIR.depth;
+    if (z >= z0 && z < z0 + STAIR.depth) return stairStepTop(k);
+  }
+  return -Infinity;
+}
+/* --- 段差ブロック（台地の東側の降り口、2段） --- */
+const BLOCKS = [
+  { x0:-1.0, x1:0.3, z0:-17.2, z1:-15.2, top: PLAT.top - 0.45 },
+  { x0: 0.3, x1:1.6, z0:-17.2, z1:-15.2, top: PLAT.top - 0.90 }
+];
+/* --- 丸太橋と両岸（浅い窪みの両側に土手、間に丸太） --- */
+const BANK = { z0:8.0, z1:12.4, w:{ x0:-19.5, x1:-15.6 }, e:{ x0:-11.4, x1:-7.5 } };
+const bankTop = heightAt(-13.5, 10.2) + 0.52;
+const LOG = { z:10.2, x0:-16.6, x1:-10.4, R:0.30 };
+LOG.axisY = bankTop - 0.08;   // 丸太の上面は岸より +0.22
+function logHeightAt(x, z){
+  if (x < LOG.x0 || x > LOG.x1) return -Infinity;
+  const dz = Math.abs(z - LOG.z);
+  if (dz >= LOG.R) return -Infinity;
+  return LOG.axisY + Math.sqrt(LOG.R * LOG.R - dz * dz);
+}
+/* --- 岩場（半球近似の岩。乗る／跨ぐ対象） --- */
+const FIELD_ROCKS = [
+  { x:10.5, z:-6.0, r:0.80, h:0.34 },
+  { x:12.3, z:-4.2, r:0.62, h:0.26 },
+  { x:13.8, z:-6.5, r:0.95, h:0.44 },
+  { x:15.2, z:-3.4, r:0.70, h:0.30 },
+  { x:12.8, z:-1.2, r:0.58, h:0.22 },
+  { x:16.5, z:-5.6, r:0.85, h:0.38 },
+  { x:14.6, z: 0.6, r:0.66, h:0.28 }
+];
+for (const r of FIELD_ROCKS) r.base = heightAt(r.x, r.z);
+function fieldRockHeightAt(x, z){
+  let h = -Infinity;
+  for (const r of FIELD_ROCKS){
+    const dx = x - r.x, dz = z - r.z;
+    const d2 = dx*dx + dz*dz;
+    if (d2 < r.r * r.r) h = Math.max(h, r.base + r.h * Math.sqrt(1 - d2 / (r.r * r.r)));
+  }
+  return h;
+}
+/* --- 統合クエリ：脚の接地・体の高さ・タップ解決はすべてこれを使う --- */
+function surfaceHeightAt(x, z){
+  let h = heightAt(x, z);
+  if (x >= PLAT.x0 && x <= PLAT.x1 && z >= PLAT.z0 && z <= PLAT.z1) h = Math.max(h, PLAT.top);
+  h = Math.max(h, stairHeightAt(x, z));
+  for (const b of BLOCKS)
+    if (x >= b.x0 && x <= b.x1 && z >= b.z0 && z <= b.z1) h = Math.max(h, b.top);
+  if (z >= BANK.z0 && z <= BANK.z1){
+    if (x >= BANK.w.x0 && x <= BANK.w.x1) h = Math.max(h, bankTop);
+    if (x >= BANK.e.x0 && x <= BANK.e.x1) h = Math.max(h, bankTop);
+  }
+  h = Math.max(h, logHeightAt(x, z));
+  h = Math.max(h, fieldRockHeightAt(x, z));
+  return h;
+}
+const _sn = new THREE.Vector3();
+function surfaceNormal(x, z, out){
+  const e = 0.10;   /* 丸太のような細い足場でも上面を「平坦」と判定できる刻み */
+  const hx = surfaceHeightAt(x + e, z) - surfaceHeightAt(x - e, z);
+  const hz = surfaceHeightAt(x, z + e) - surfaceHeightAt(x, z - e);
+  out.set(-hx / (2 * e), 1, -hz / (2 * e)).normalize();
+  return out;
+}
+function onLog(x, z){
+  if (x < LOG.x0 + 0.2 || x > LOG.x1 - 0.2 || Math.abs(z - LOG.z) >= LOG.R + 0.18) return false;
+  return Math.abs(surfaceHeightAt(x, z) - logHeightAt(x, z)) < 0.02;
+}
+/* 構造物の占有エリア（植生・装飾の配置回避用） */
+function inStructureArea(x, z, m){
+  m = m || 0;
+  if (x > PLAT.x0 - m && x < PLAT.x1 + m && z > PLAT.z0 - m && z < PLAT.z1 + m) return true;
+  if (Math.abs(x - STAIR.cx) < STAIR.hw + m && z > STAIR.zEdge - m && z < STAIR.zEdge + STAIR.steps * STAIR.depth + m) return true;
+  for (const b of BLOCKS)
+    if (x > b.x0 - m && x < b.x1 + m && z > b.z0 - m && z < b.z1 + m) return true;
+  if (z > BANK.z0 - m && z < BANK.z1 + m && x > BANK.w.x0 - m && x < BANK.e.x1 + m) return true;
+  return false;
+}
+function inRockField(x, z, m){
+  return Math.hypot(x - 13.8, z + 3.4) < 5.6 + (m || 0);
+}
+
+/* ============================================================
+   足場探索：予測ホーム周辺の候補から「届く・滑らない・
+   他の脚と重ならない」着地点を選ぶ（二足用に間隔を調整）
+============================================================ */
+const FOOT_OFFSETS = [
+  [0, 0], [0.2, 0], [-0.2, 0], [0, 0.2], [0, -0.2],
+  [0.38, 0], [-0.38, 0], [0, 0.38], [0, -0.38],
+  [0.27, 0.27], [-0.27, 0.27], [0.27, -0.27], [-0.27, -0.27]
+];
+const MIN_NORMAL_Y = 0.60;   // これより急な面には足を置かない
+const FOOT_CLEARANCE = 0.22; // 左右の脚の着地点との最小間隔（二足用）
+function findFoothold(leg, out){
+  leg.candidates.length = 0;
+  let bestScore = Infinity, bestCand = null;
+  let leastRise = Infinity, fallback = null;
+  for (const [ox, oz] of FOOT_OFFSETS){
+    const cx = leg.home.x + ox, cz = leg.home.z + oz;
+    const cy = surfaceHeightAt(cx, cz);
+    surfaceNormal(cx, cz, _sn);
+    const rise = cy - leg.footPos.y;
+    let ok = _sn.y >= MIN_NORMAL_Y && rise <= STEP_UP_MAX && rise >= -STEP_DOWN_MAX;
+    if (ok){
+      for (const o of legs){
+        if (o === leg) continue;
+        const tx = o.stepping ? o.to.x : o.footPos.x;
+        const tz = o.stepping ? o.to.z : o.footPos.z;
+        if (Math.hypot(cx - tx, cz - tz) < FOOT_CLEARANCE){ ok = false; break; }
+      }
+    }
+    const cand = { x: cx, y: cy, z: cz, ok, chosen: false };
+    leg.candidates.push(cand);
+    if (Math.abs(rise) < leastRise){ leastRise = Math.abs(rise); fallback = cand; }
+    if (ok){
+      const score = Math.hypot(ox, oz) + Math.max(0, rise) * 0.45;
+      if (score < bestScore){ bestScore = score; out.set(cx, cy, cz); bestCand = cand; }
+    }
+  }
+  if (bestCand) bestCand.chosen = true;
+  else if (fallback){ out.set(fallback.x, fallback.y, fallback.z); fallback.chosen = true; }
+  return out;
+}
+
+/* ============================================================
+   地面メッシュ（元の実験からそのまま）
+============================================================ */
+{
+  const SIZE = 150, SEG = 150;
+  const geo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG);
+  geo.rotateX(-Math.PI/2);
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  const cGrass = new THREE.Color(0x69985c);
+  const cDry   = new THREE.Color(0xa8a06d);
+  const cRock  = new THREE.Color(0x8d8478);
+  const cLow   = new THREE.Color(0x51784a);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++){
+    const x = pos.getX(i), z = pos.getZ(i);
+    const y = heightAt(x, z);
+    pos.setY(i, y);
+    groundNormal(x, z, _n);
+    const slope = 1 - _n.y;                                  // 0=平坦
+    const dryMix = THREE.MathUtils.clamp(0.5 + 0.28*Math.sin(x*0.21 + z*0.13) + (y - 0.4)*0.16, 0, 1);
+    c.copy(cGrass).lerp(cDry, dryMix * 0.55);
+    if (y < -0.6) c.lerp(cLow, Math.min(1, (-0.6 - y) * 0.35));
+    c.lerp(cRock, THREE.MathUtils.smoothstep(slope, 0.06, 0.30));
+    const jitter = 0.94 + 0.09 * Math.abs(Math.sin(x*12.9898 + z*78.233));
+    colors[i*3]   = c.r * jitter;
+    colors[i*3+1] = c.g * jitter;
+    colors[i*3+2] = c.b * jitter;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  const terrain = new THREE.Mesh(geo,
+    new THREE.MeshStandardMaterial({ vertexColors:true, roughness:1.0, metalness:0.0 }));
+  terrain.receiveShadow = true;
+  terrain.name = 'terrain';
+  scene.add(terrain);
+}
+
+/* ============================================================
+   植生・小物（元の実験からそのまま）
+============================================================ */
+function rand(seedObj){
+  seedObj.s = (seedObj.s * 16807) % 2147483647;
+  return (seedObj.s - 1) / 2147483646;
+}
+const rng = { s: 1234567 };
+const trunkMat = new THREE.MeshStandardMaterial({ color:0x6e4f33, roughness:1 });
+const leafMats = [0x5d8148, 0x6d9153, 0x7fa45f, 0x527a44].map(c =>
+  new THREE.MeshStandardMaterial({ color:c, roughness:1 }));
+const rockMat = new THREE.MeshStandardMaterial({ color:0x8d8478, roughness:1, flatShading:true });
+const treePositions = [];
+
+function makeTree(x, z, s){
+  const g = new THREE.Group();
+  const y = heightAt(x, z);
+  const trunkH = 1.5 * s;
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.09*s, 0.16*s, trunkH, 6), trunkMat);
+  trunk.position.y = trunkH/2;
+  trunk.castShadow = true;
+  g.add(trunk);
+  const lm = leafMats[Math.floor(rand(rng) * leafMats.length)];
+  const blobs = 3 + Math.floor(rand(rng) * 2);
+  for (let i = 0; i < blobs; i++){
+    const r = (0.75 - i*0.13) * s;
+    const b = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), lm);
+    b.position.set((rand(rng)-0.5)*0.7*s, trunkH + 0.55*s + i*0.5*s, (rand(rng)-0.5)*0.7*s);
+    b.castShadow = true;
+    g.add(b);
+  }
+  g.position.set(x, y - 0.05, z);
+  g.rotation.y = rand(rng) * Math.PI * 2;
+  scene.add(g);
+  treePositions.push(new THREE.Vector3(x, y, z));
+}
+for (let i = 0; i < 26; i++){
+  let x = 0, z = 0;
+  for (let tries = 0; tries < 8; tries++){
+    const a = rand(rng) * Math.PI * 2;
+    const r = 7 + rand(rng) * (WORLD_R - 6);
+    x = Math.cos(a)*r; z = Math.sin(a)*r;
+    if (!inStructureArea(x, z, 1.4) && !inRockField(x, z, 0.6)) break;
+  }
+  if (inStructureArea(x, z, 1.4) || inRockField(x, z, 0.6)) continue;
+  makeTree(x, z, 0.8 + rand(rng)*0.9);
+}
+for (let i = 0; i < 15; i++){
+  let x = 0, z = 0, placed = false;
+  for (let tries = 0; tries < 8; tries++){
+    const a = rand(rng) * Math.PI * 2;
+    const r = 4 + rand(rng) * (WORLD_R - 2);
+    x = Math.cos(a)*r; z = Math.sin(a)*r;
+    if (!inStructureArea(x, z, 0.9) && !inRockField(x, z, 0.4)){ placed = true; break; }
+  }
+  if (!placed) continue;
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.3 + rand(rng)*0.55, 0), rockMat);
+  rock.position.set(x, heightAt(x, z) + 0.08, z);
+  rock.rotation.set(rand(rng)*3, rand(rng)*3, rand(rng)*3);
+  rock.scale.y = 0.65;
+  rock.castShadow = true; rock.receiveShadow = true;
+  scene.add(rock);
+}
+/* 草の房（インスタンシング） */
+{
+  const N = 260;
+  const tuft = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(0.09, 0.34, 5),
+    new THREE.MeshStandardMaterial({ color:0x59854c, roughness:1 }), N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+  const p = new THREE.Vector3(), e = new THREE.Euler();
+  for (let i = 0; i < N; i++){
+    let x = 0, z = 0, ok = false;
+    for (let tries = 0; tries < 6; tries++){
+      const a = rand(rng) * Math.PI * 2, r = Math.sqrt(rand(rng)) * (WORLD_R + 2);
+      x = Math.cos(a)*r; z = Math.sin(a)*r;
+      if (!inStructureArea(x, z, 0.15)){ ok = true; break; }
+    }
+    p.set(x, heightAt(x, z) + 0.13, z);
+    e.set((rand(rng)-0.5)*0.35, rand(rng)*Math.PI, (rand(rng)-0.5)*0.35);
+    q.setFromEuler(e);
+    const s = ok ? 0.7 + rand(rng)*1.1 : 0.0001;
+    sc.set(s, s*(0.8 + rand(rng)*0.7), s);
+    m.compose(p, q, sc);
+    tuft.setMatrixAt(i, m);
+  }
+  scene.add(tuft);
+}
+/* 花（インスタンシング、色つき） */
+{
+  const N = 130;
+  const flower = new THREE.InstancedMesh(
+    new THREE.IcosahedronGeometry(0.055, 0),
+    new THREE.MeshStandardMaterial({ roughness:0.6, emissiveIntensity:0.35 }), N);
+  const palette = [0xffb7c9, 0xfff3f0, 0xffd76e, 0xc9a7ff].map(c => new THREE.Color(c));
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(1,1,1);
+  const p = new THREE.Vector3();
+  for (let i = 0; i < N; i++){
+    let x = 0, z = 0, ok = false;
+    for (let tries = 0; tries < 6; tries++){
+      const a = rand(rng) * Math.PI * 2, r = Math.sqrt(rand(rng)) * (WORLD_R - 2);
+      x = Math.cos(a)*r; z = Math.sin(a)*r;
+      if (!inStructureArea(x, z, 0.15)){ ok = true; break; }
+    }
+    p.set(x, heightAt(x, z) + 0.10 + rand(rng)*0.08, z);
+    sc.setScalar(ok ? 1 : 0.0001);
+    m.compose(p, q, sc);
+    flower.setMatrixAt(i, m);
+    const col = palette[Math.floor(rand(rng) * palette.length)];
+    flower.setColorAt(i, col);
+  }
+  scene.add(flower);
+}
+/* 蛍／花粉の粒子 */
+let fireflies, fireflyBase;
+{
+  const N = 130;
+  fireflyBase = new Float32Array(N * 4); // x,z, phase, speed
+  const posArr = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++){
+    const a = rand(rng) * Math.PI * 2, r = Math.sqrt(rand(rng)) * (WORLD_R + 4);
+    fireflyBase[i*4]   = Math.cos(a) * r;
+    fireflyBase[i*4+1] = Math.sin(a) * r;
+    fireflyBase[i*4+2] = rand(rng) * Math.PI * 2;
+    fireflyBase[i*4+3] = 0.4 + rand(rng) * 0.8;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const cx = cv.getContext('2d');
+  const grad = cx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,235,180,1)');
+  grad.addColorStop(0.35, 'rgba(255,205,120,0.55)');
+  grad.addColorStop(1, 'rgba(255,190,90,0)');
+  cx.fillStyle = grad; cx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv);
+  fireflies = new THREE.Points(geo, new THREE.PointsMaterial({
+    size: 0.55, map: tex, transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, color: 0xffd98a, sizeAttenuation: true
+  }));
+  scene.add(fireflies);
+}
+
+/* ============================================================
+   コース地形のメッシュ（高さ関数と一致させる）
+============================================================ */
+const stoneMat  = new THREE.MeshStandardMaterial({ color:0x9a8d7a, roughness:1, flatShading:true });
+const stoneMat2 = new THREE.MeshStandardMaterial({ color:0x877c6e, roughness:1, flatShading:true });
+const dirtMat   = new THREE.MeshStandardMaterial({ color:0x7d6248, roughness:1 });
+function addBox(cx, cz, w, d, top, depth, mat){
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, depth, d), mat);
+  mesh.position.set(cx, top - depth / 2, cz);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  scene.add(mesh);
+  return mesh;
+}
+/* 台地（岩の台） */
+addBox((PLAT.x0 + PLAT.x1) / 2, (PLAT.z0 + PLAT.z1) / 2,
+  PLAT.x1 - PLAT.x0, PLAT.z1 - PLAT.z0, PLAT.top, 4.5, stoneMat2);
+/* 階段（段ごとに箱） */
+for (let k = 1; k <= STAIR.steps; k++){
+  const z0 = STAIR.zEdge + (STAIR.steps - k) * STAIR.depth;
+  addBox(STAIR.cx, z0 + STAIR.depth / 2, STAIR.hw * 2, STAIR.depth,
+    stairStepTop(k), 3.0, k % 2 ? stoneMat : stoneMat2);
+}
+/* 段差ブロック */
+for (const b of BLOCKS)
+  addBox((b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2, b.x1 - b.x0, b.z1 - b.z0, b.top, 3.0, stoneMat);
+/* 両岸（土手） */
+addBox((BANK.w.x0 + BANK.w.x1) / 2, (BANK.z0 + BANK.z1) / 2,
+  BANK.w.x1 - BANK.w.x0, BANK.z1 - BANK.z0, bankTop, 2.6, dirtMat);
+addBox((BANK.e.x0 + BANK.e.x1) / 2, (BANK.z0 + BANK.z1) / 2,
+  BANK.e.x1 - BANK.e.x0, BANK.z1 - BANK.z0, bankTop, 2.6, dirtMat);
+/* 丸太 */
+{
+  const log = new THREE.Mesh(
+    new THREE.CylinderGeometry(LOG.R, LOG.R, LOG.x1 - LOG.x0, 14), trunkMat);
+  log.rotation.z = Math.PI / 2;
+  log.position.set((LOG.x0 + LOG.x1) / 2, LOG.axisY, LOG.z);
+  log.castShadow = true; log.receiveShadow = true;
+  scene.add(log);
+  const endMat = new THREE.MeshStandardMaterial({ color:0xd9b98c, roughness:1 });
+  for (const ex of [LOG.x0, LOG.x1]){
+    const cap = new THREE.Mesh(new THREE.CircleGeometry(LOG.R * 0.96, 14), endMat);
+    cap.position.set(ex + (ex === LOG.x0 ? -0.006 : 0.006), LOG.axisY, LOG.z);
+    cap.rotation.y = ex === LOG.x0 ? -Math.PI / 2 : Math.PI / 2;
+    scene.add(cap);
+  }
+}
+/* 岩場の岩（半球近似メッシュ：球を潰して高さ関数に合わせる） */
+for (const r of FIELD_ROCKS){
+  const rock = new THREE.Mesh(new THREE.SphereGeometry(r.r, 12, 9), rockMat);
+  rock.scale.y = r.h / r.r;
+  rock.position.set(r.x, r.base, r.z);
+  rock.rotation.y = (r.x * 7.3 + r.z * 3.1) % (Math.PI * 2);
+  rock.castShadow = true; rock.receiveShadow = true;
+  scene.add(rock);
+}
+/* 台地の上の草（統合高さで配置） */
+{
+  const tuftGeo = new THREE.ConeGeometry(0.09, 0.34, 5);
+  const tuftMat = new THREE.MeshStandardMaterial({ color:0x59854c, roughness:1 });
+  for (let i = 0; i < 14; i++){
+    const x = PLAT.x0 + 0.7 + rand(rng) * (PLAT.x1 - PLAT.x0 - 1.4);
+    const z = PLAT.z0 + 0.7 + rand(rng) * (PLAT.z1 - PLAT.z0 - 1.4);
+    if (Math.abs(x - STAIR.cx) < 1.6 && z > PLAT.z1 - 1.2) continue;
+    const tuft = new THREE.Mesh(tuftGeo, tuftMat);
+    tuft.position.set(x, surfaceHeightAt(x, z) + 0.13, z);
+    tuft.rotation.set((rand(rng)-0.5)*0.3, rand(rng)*Math.PI, (rand(rng)-0.5)*0.3);
+    const s = 0.8 + rand(rng);
+    tuft.scale.set(s, s, s);
+    scene.add(tuft);
+  }
+}
+
+/* ============================================================
+   まる（maru.js のSDFモデル）
+   全身が1枚メッシュなので、脚の三角形を取り除いて胴体だけを使い、
+   脚はIK用の別メッシュに差し替える。腕は頂点変形で振る。
+============================================================ */
+const HIP_LOCAL_Y = 0.80;          // maru ローカル座標での股の高さ
+const maru = createMaruCharacter({}, { resolution: 0.03, outline: 0.012 });
+let maruGeo = null, armVerts = null;
+{
+  const src = maru.children.find(c => c.name === 'body').geometry;
+  const posA = src.attributes.position.array;
+  const idxA = src.index.array;
+  const keep = [];
+  for (let t = 0; t < idxA.length; t += 3){
+    let allLeg = true;
+    for (let v = 0; v < 3; v++){
+      const i3 = idxA[t + v] * 3;
+      if (!(posA[i3 + 1] < 0.76 && Math.abs(posA[i3]) < 0.42)){ allLeg = false; break; }
+    }
+    if (!allLeg) keep.push(idxA[t], idxA[t + 1], idxA[t + 2]);
+  }
+  maruGeo = new THREE.BufferGeometry();
+  maruGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(posA), 3));
+  maruGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(src.attributes.normal.array), 3));
+  maruGeo.setIndex(keep);
+  maruGeo.computeBoundingSphere();
+  for (const c of maru.children){
+    if (c.name === 'body' || c.name === 'outline'){ c.geometry = maruGeo; }
+    if (c.name === 'body') c.castShadow = true;
+  }
+  /* 腕の頂点（肩を支点に x 軸まわりへ回して振る） */
+  const p = maruGeo.attributes.position.array;
+  armVerts = { L: [], R: [] };
+  for (let i = 0; i < p.length; i += 3){
+    const x = p[i], y = p[i + 1];
+    if (Math.abs(x) > 0.40 && y > 0.55 && y < 1.52) (x > 0 ? armVerts.R : armVerts.L).push(i / 3);
+  }
+}
+const armBasePos = new Float32Array(maruGeo.attributes.position.array);
+const armBaseNor = new Float32Array(maruGeo.attributes.normal.array);
+const ARM_PIVOT = { y: 1.275, z: 0.0, x: 0.48 };
+function swingArms(angR, angL){
+  const posA = maruGeo.attributes.position.array;
+  const norA = maruGeo.attributes.normal.array;
+  const apply = (list, ang) => {
+    if (!list.length) return;
+    const px = (list === armVerts.R ? ARM_PIVOT.x : -ARM_PIVOT.x);
+    const c = Math.cos(ang), s = Math.sin(ang);
+    for (const vi of list){
+      const i3 = vi * 3;
+      const y = armBasePos[i3 + 1] - ARM_PIVOT.y, z = armBasePos[i3 + 2] - ARM_PIVOT.z;
+      posA[i3]     = armBasePos[i3];
+      posA[i3 + 1] = ARM_PIVOT.y + y * c - z * s;
+      posA[i3 + 2] = ARM_PIVOT.z + y * s + z * c;
+      const ny = armBaseNor[i3 + 1], nz = armBaseNor[i3 + 2];
+      norA[i3 + 1] = ny * c - nz * s;
+      norA[i3 + 2] = ny * s + nz * c;
+      void px;
+    }
+  };
+  apply(armVerts.R, angR);
+  apply(armVerts.L, angL);
+  maruGeo.attributes.position.needsUpdate = true;
+  maruGeo.attributes.normal.needsUpdate = true;
+}
+
+/* ============================================================
+   ウォーカー（二足リグ）
+   walker（位置＋進行方向）＞ bodyG（傾き・揺れ）＞ maru ＋ 股アンカー
+============================================================ */
+function shadowed(mesh){ mesh.castShadow = true; return mesh; }
+
+const walker = new THREE.Group();
+scene.add(walker);
+const bodyG = new THREE.Group();
+walker.add(bodyG);
+maru.position.y = -HIP_LOCAL_Y;
+bodyG.add(maru);
+
+const creature = {
+  pos: new THREE.Vector3(0, 0, 0),
+  heading: 0.6,
+  speed: 0,
+  gaitPhase: 0,
+  state: 'tour',
+  stateTime: 0,
+  tourIndex: 0,
+  target: new THREE.Vector3(-6, 0, -10.6),
+  hipY: 0,
+  shiftX: 0
+};
+creature.pos.y = surfaceHeightAt(0, 0);
+
+/* 脚（メッシュはワールド空間で IK 配置） */
+const L1 = 0.44, L2 = 0.44;               // 大腿・脛の長さ
+const STAND_H = 0.74;                      // 股関節の高さの目安
+const HIP_HALF = 0.15;                     // 股の半間隔（maru の関節位置に合わせる）
+const skinMat = (() => {
+  const ramp = new THREE.DataTexture(new Uint8Array([200, 232, 255]), 3, 1, THREE.RedFormat);
+  ramp.minFilter = ramp.magFilter = THREE.NearestFilter;
+  ramp.needsUpdate = true;
+  return new THREE.MeshToonMaterial({ color:0xffe8d6, gradientMap: ramp });
+})();
+const legDefs = [
+  { name:'L', side:-1 },
+  { name:'R', side: 1 }
+];
+const legs = [];
+for (const def of legDefs){
+  const anchor = new THREE.Object3D();
+  anchor.position.set(def.side * HIP_HALF, 0, 0);
+  bodyG.add(anchor);
+  const upper = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.060, 0.086, 1, 10), skinMat));
+  const lower = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.062, 1, 10), skinMat));
+  const knee  = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.072, 10, 8), skinMat));
+  const foot  = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.10, 12, 10), skinMat));
+  foot.scale.set(1.05, 0.55, 1.7);
+  scene.add(upper, lower, knee, foot);
+  legs.push({
+    ...def,
+    anchor, upper, lower, kneeMesh: knee, footMesh: foot,
+    hipWorld: new THREE.Vector3(),
+    footPos: new THREE.Vector3(),
+    home: new THREE.Vector3(),
+    chosen: new THREE.Vector3(),
+    candidates: [],
+    stepping: false, stepT: 0, stepDur: 0.26, lift: 0.16,
+    from: new THREE.Vector3(), to: new THREE.Vector3(),
+    kneePos: new THREE.Vector3()
+  });
+}
+/* 初期の足位置 */
+{
+  const fwd = new THREE.Vector3(Math.sin(creature.heading), 0, Math.cos(creature.heading));
+  const right = new THREE.Vector3(fwd.z, 0, -fwd.x);
+  for (const leg of legs){
+    leg.footPos.copy(creature.pos)
+      .addScaledVector(right, leg.side * 0.17);
+    leg.footPos.y = surfaceHeightAt(leg.footPos.x, leg.footPos.z);
+    leg.chosen.copy(leg.footPos);
+  }
+  creature.hipY = surfaceHeightAt(0, 0) + STAND_H;
+}
+
+/* 骨格表示 */
+const skelGroup = new THREE.Group();
+skelGroup.visible = false;
+scene.add(skelGroup);
+const SKEL_PAIRS = 2 * 2 + 3;   // 脚×2（股→膝、膝→足）＋股バー＋背骨＋首→頭
+const skelPos = new Float32Array(SKEL_PAIRS * 2 * 3);
+const skelGeo = new THREE.BufferGeometry();
+skelGeo.setAttribute('position', new THREE.BufferAttribute(skelPos, 3));
+const skelLines = new THREE.LineSegments(skelGeo, new THREE.LineBasicMaterial({
+  color: 0x7df9ff, transparent: true, opacity: 0.95, depthTest: false }));
+skelLines.renderOrder = 99;
+skelGroup.add(skelLines);
+const jointMeshes = [], targetMeshes = [];
+for (let i = 0; i < 8; i++){
+  const j = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 8),
+    new THREE.MeshBasicMaterial({ color: 0xffe066, depthTest: false }));
+  j.renderOrder = 100;
+  skelGroup.add(j); jointMeshes.push(j);
+}
+for (let i = 0; i < 2; i++){
+  const t = new THREE.Mesh(new THREE.RingGeometry(0.09, 0.13, 20),
+    new THREE.MeshBasicMaterial({ color: 0xff8fa3, side: THREE.DoubleSide, depthTest: false }));
+  t.rotation.x = -Math.PI/2; t.renderOrder = 100;
+  skelGroup.add(t); targetMeshes.push(t);
+}
+/* 足場探索の候補点（骨格表示時：合格=シアン／不合格=灰／選択=ピンク） */
+const candPos = new Float32Array(2 * FOOT_OFFSETS.length * 3);
+const candCol = new Float32Array(2 * FOOT_OFFSETS.length * 3);
+const candGeo = new THREE.BufferGeometry();
+candGeo.setAttribute('position', new THREE.BufferAttribute(candPos, 3));
+candGeo.setAttribute('color', new THREE.BufferAttribute(candCol, 3));
+const candPoints = new THREE.Points(candGeo, new THREE.PointsMaterial({
+  size: 0.08, vertexColors: true, depthTest: false, transparent: true, opacity: 0.95 }));
+candPoints.renderOrder = 100;
+skelGroup.add(candPoints);
+document.getElementById('skelBtn').addEventListener('click', (ev) => {
+  skelGroup.visible = !skelGroup.visible;
+  ev.currentTarget.classList.toggle('on', skelGroup.visible);
+});
+if (window.__shotSkel) skelGroup.visible = true;
+
+/* ============================================================
+   IK（2ボーン、ポールベクトルつき）※元の実験からそのまま
+============================================================ */
+const _axis = new THREE.Vector3(), _perp = new THREE.Vector3(), _pole = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+function solveIK(hip, target, poleDir, kneeOut){
+  _axis.copy(target).sub(hip);
+  let d = _axis.length();
+  const maxD = (L1 + L2) * 0.999;
+  d = THREE.MathUtils.clamp(d, 0.1, maxD);
+  _axis.normalize();
+  const a = (L1*L1 - L2*L2 + d*d) / (2 * d);
+  const h = Math.sqrt(Math.max(L1*L1 - a*a, 0));
+  _pole.copy(poleDir);
+  _perp.copy(_pole).addScaledVector(_axis, -_pole.dot(_axis));
+  if (_perp.lengthSq() < 1e-6) _perp.set(0, 0, 1);
+  _perp.normalize();
+  kneeOut.copy(hip).addScaledVector(_axis, a).addScaledVector(_perp, h);
+}
+const _mid = new THREE.Vector3(), _dir = new THREE.Vector3();
+function placeBone(mesh, a, b){
+  _mid.copy(a).add(b).multiplyScalar(0.5);
+  mesh.position.copy(_mid);
+  _dir.copy(b).sub(a);
+  const len = Math.max(_dir.length(), 0.001);
+  mesh.quaternion.setFromUnitVectors(UP, _dir.normalize());
+  mesh.scale.set(1, len, 1);
+}
+
+/* ============================================================
+   入力（オービット＋地面タップで移動）※元の実験からそのまま
+============================================================ */
+let camAz = 0.9, camEl = 0.38, camDist = 8.5;
+let camAzT = camAz, camElT = camEl, camDistT = camDist;
+let lastInteract = -10;
+const pointers = new Map();
+let downInfo = null, pinchDist = 0;
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+
+let perfT = 0;
+function perfNow(){ return perfT; }
+
+function pickGround(clientX, clientY){
+  ndc.set((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const o = raycaster.ray.origin, d = raycaster.ray.direction;
+  let t = 0, prevT = 0, prevDiff = o.y - surfaceHeightAt(o.x, o.z);
+  const p = new THREE.Vector3();
+  for (let i = 0; i < 420; i++){
+    t += 0.2;
+    p.copy(o).addScaledVector(d, t);
+    const diff = p.y - surfaceHeightAt(p.x, p.z);
+    if (diff <= 0 && prevDiff > 0){
+      let lo = prevT, hi = t;
+      for (let k = 0; k < 14; k++){
+        const mid = (lo + hi) / 2;
+        p.copy(o).addScaledVector(d, mid);
+        if (p.y - surfaceHeightAt(p.x, p.z) > 0) lo = mid; else hi = mid;
+      }
+      p.copy(o).addScaledVector(d, (lo + hi) / 2);
+      return p;
+    }
+    prevDiff = diff; prevT = t;
+    if (t > 160) break;
+  }
+  return null;
+}
+
+const dom = renderer.domElement;
+dom.addEventListener('pointerdown', (ev) => {
+  dom.setPointerCapture(ev.pointerId);
+  pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (pointers.size === 1) downInfo = { x: ev.clientX, y: ev.clientY, time: performance.now(), moved: 0 };
+  if (pointers.size === 2){
+    const [p1, p2] = [...pointers.values()];
+    pinchDist = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+  }
+  lastInteract = perfNow();
+});
+dom.addEventListener('pointermove', (ev) => {
+  if (!pointers.has(ev.pointerId)) return;
+  const prev = pointers.get(ev.pointerId);
+  const dx = ev.clientX - prev.x, dy = ev.clientY - prev.y;
+  pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  lastInteract = perfNow();
+  if (pointers.size === 1){
+    if (downInfo) downInfo.moved += Math.abs(dx) + Math.abs(dy);
+    camAzT -= dx * 0.0052;
+    camElT = THREE.MathUtils.clamp(camElT + dy * 0.004, 0.06, 1.25);
+  } else if (pointers.size === 2){
+    const [p1, p2] = [...pointers.values()];
+    const nd = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    if (pinchDist > 0) camDistT = THREE.MathUtils.clamp(camDistT * (pinchDist / nd), 4.0, 20);
+    pinchDist = nd;
+  }
+});
+function endPointer(ev){
+  pointers.delete(ev.pointerId);
+  if (pointers.size < 2) pinchDist = 0;
+  if (downInfo && pointers.size === 0){
+    const dt = performance.now() - downInfo.time;
+    if (downInfo.moved < 8 && dt < 450){
+      const hit = pickGround(ev.clientX, ev.clientY);
+      if (hit){
+        const r = Math.hypot(hit.x, hit.z);
+        if (r > WORLD_R){ hit.x *= WORLD_R / r; hit.z *= WORLD_R / r; }
+        creature.target.copy(hit);
+        creature.state = 'walk';
+        creature.stateTime = 0;
+        showTargetRing(hit);
+      }
+    }
+    downInfo = null;
+  }
+}
+dom.addEventListener('pointerup', endPointer);
+dom.addEventListener('pointercancel', endPointer);
+dom.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  camDistT = THREE.MathUtils.clamp(camDistT * (1 + Math.sign(ev.deltaY) * 0.09), 4.0, 20);
+  lastInteract = perfNow();
+}, { passive: false });
+
+/* 移動先マーカー */
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.22, 0.3, 28),
+  new THREE.MeshBasicMaterial({ color: 0xffd9a0, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false }));
+ring.rotation.x = -Math.PI/2;
+scene.add(ring);
+let ringTime = 99;
+function showTargetRing(p){
+  ring.position.set(p.x, surfaceHeightAt(p.x, p.z) + 0.06, p.z);
+  ringTime = 0;
+}
+
+/* ============================================================
+   歩行ロジック（二足版）
+============================================================ */
+const _fwd = new THREE.Vector3(), _right = new THREE.Vector3(), _hipW = new THREE.Vector3();
+function damp(cur, target, lambda, dt){ return THREE.MathUtils.damp(cur, target, lambda, dt); }
+
+/* コース巡回ウェイポイント：階段→台地→段差ブロック→岩場→丸太橋→戻る（元の実験と同一） */
+const TOUR = [
+  { x:-6.0,  z:-10.6, dwell:0   },  // 階段下
+  { x:-6.0,  z:-13.4, dwell:0   },  // 階段を登り切る
+  { x:-6.0,  z:-16.6, dwell:1.8 },  // 台地上
+  { x:-0.35, z:-16.2, dwell:0   },  // 段差ブロック1
+  { x: 0.95, z:-16.2, dwell:0   },  // 段差ブロック2
+  { x: 3.4,  z:-14.6, dwell:0   },  // 地面へ降りる
+  { x: 9.6,  z:-8.0,  dwell:0   },  // 岩場へ
+  { x: 13.6, z:-3.6,  dwell:1.4 },  // 岩場中央
+  { x: 12.4, z: 2.6,  dwell:0   },  // 岩場を抜ける
+  { x: 2.0,  z: 7.6,  dwell:0   },  // 南へ
+  { x:-16.8, z: 13.4, dwell:0   },  // 丸太橋・西岸の南の登り口（西岸は南側だけ段差が緩い）
+  { x:-17.4, z: 10.2, dwell:0   },  // 丸太橋・西岸
+  { x:-13.5, z: 10.2, dwell:0   },  // 丸太の中央
+  { x: -9.6, z: 10.2, dwell:1.4 },  // 東岸
+  { x: -3.0, z: 5.0,  dwell:0   },  // 戻り
+  { x:  0.0, z: 0.5,  dwell:1.2 }   // スタート付近
+];
+function nearestTourIndex(){
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < TOUR.length; i++){
+    const d = Math.hypot(TOUR[i].x - creature.pos.x, TOUR[i].z - creature.pos.z);
+    if (d < bestD){ bestD = d; best = i; }
+  }
+  return (best + 1) % TOUR.length;   // 最寄りの「次」から再開する
+}
+
+function updateWalker(dt, t){
+  /* --- AI（コース巡回が基本動作。タップ移動が割り込み、終われば巡回再開） --- */
+  creature.stateTime += dt;
+  if (creature.state === 'tour'){
+    const wp = TOUR[creature.tourIndex];
+    creature.target.set(wp.x, 0, wp.z);
+  }
+  const toTarget = _fwd.copy(creature.target).sub(creature.pos); toTarget.y = 0;
+  /* 丸太の上では目標を丸太の軸上に寄せ、進路が谷へ逸れないようにする */
+  if (onLog(creature.pos.x, creature.pos.z)) toTarget.z = LOG.z - creature.pos.z;
+  const distT = toTarget.length();
+  let desiredSpeed = 0;
+  if (creature.state === 'idle'){
+    if (creature.stateTime > 1.1 + (creature.seedIdle || 0)){
+      creature.state = 'tour'; creature.stateTime = 0;
+    }
+  } else { /* walk / tour */
+    const arriveR = creature.state === 'tour' ? 0.62 : 0.55;
+    if (distT < arriveR){
+      if (creature.state === 'tour'){
+        creature.seedIdle = TOUR[creature.tourIndex].dwell || 0;
+        creature.tourIndex = (creature.tourIndex + 1) % TOUR.length;
+      } else {
+        creature.tourIndex = nearestTourIndex();
+        creature.seedIdle = Math.random() * 1.6;
+      }
+      creature.state = 'idle'; creature.stateTime = 0;
+    } else if (creature.stateTime > 16){
+      /* 詰まり救済：その目標は諦めて巡回に戻る */
+      if (creature.state === 'tour') creature.tourIndex = (creature.tourIndex + 1) % TOUR.length;
+      else creature.tourIndex = nearestTourIndex();
+      creature.state = 'idle'; creature.stateTime = 0; creature.seedIdle = 0.4;
+    } else {
+      desiredSpeed = distT < 1.6 ? 0.85 : 1.9;
+    }
+  }
+  /* 木の幹との簡易コリジョン（めり込まない） */
+  for (const tp of treePositions){
+    const dx = creature.pos.x - tp.x, dz = creature.pos.z - tp.z;
+    const d2 = dx*dx + dz*dz;
+    if (d2 < 0.6 * 0.6 && d2 > 1e-6){
+      const d = Math.sqrt(d2);
+      creature.pos.x = tp.x + dx / d * 0.6;
+      creature.pos.z = tp.z + dz / d * 0.6;
+    }
+  }
+  /* --- 旋回と前進（登れない段差は避けて回る） --- */
+  let turnRate = 0;
+  if (creature.state !== 'idle' && distT > 0.05){
+    let targetHeading = Math.atan2(toTarget.x, toTarget.z);
+    const curH = surfaceHeightAt(creature.pos.x, creature.pos.z);
+    let blocked = true;
+    for (const off of [0, 0.55, -0.55, 1.1, -1.1, 1.75, -1.75]){
+      const h = targetHeading + off;
+      const ah = surfaceHeightAt(
+        creature.pos.x + Math.sin(h) * 1.25, creature.pos.z + Math.cos(h) * 1.25);
+      if (ah - curH <= STEP_UP_MAX && ah - curH >= -1.2){ targetHeading = h; blocked = false; break; }
+    }
+    if (blocked) desiredSpeed = 0;   /* どの方向も無理なら止まって向きだけ変える */
+    let diff = targetHeading - creature.heading;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const maxTurn = 1.7 * dt;
+    const turn = THREE.MathUtils.clamp(diff, -maxTurn, maxTurn);
+    creature.heading += turn;
+    turnRate = turn / Math.max(dt, 0.001);
+    desiredSpeed *= THREE.MathUtils.clamp(1.15 - Math.abs(diff) * 0.55, 0.25, 1);
+  }
+  creature.speed = damp(creature.speed, desiredSpeed, 4.5, dt);
+  const fwdX = Math.sin(creature.heading), fwdZ = Math.cos(creature.heading);
+  creature.pos.x += fwdX * creature.speed * dt;
+  creature.pos.z += fwdZ * creature.speed * dt;
+  const rr = Math.hypot(creature.pos.x, creature.pos.z);
+  if (rr > WORLD_R){ creature.pos.x *= WORLD_R / rr; creature.pos.z *= WORLD_R / rr; }
+  creature.gaitPhase += dt * creature.speed * 3.1;
+  const moveBlend = THREE.MathUtils.clamp(creature.speed / 1.2, 0, 1);
+
+  /* --- 脚：ホーム位置と足場探索 --- */
+  _fwd.set(fwdX, 0, fwdZ);
+  _right.set(fwdZ, 0, -fwdX);
+  const onLogNow = onLog(creature.pos.x, creature.pos.z);
+  for (const leg of legs){
+    leg.home.copy(creature.pos)
+      .addScaledVector(_right, leg.side * 0.17)
+      .addScaledVector(_fwd, creature.speed * 0.20);
+    if (onLogNow) leg.home.z = THREE.MathUtils.clamp(leg.home.z, LOG.z - 0.19, LOG.z + 0.19);
+    leg.home.y = surfaceHeightAt(leg.home.x, leg.home.z);
+    findFoothold(leg, leg.chosen);   /* 足場探索で実際の着地点を決める */
+  }
+  /* --- ステップ判定（二足：同時に振るのは片脚だけ） --- */
+  const anyStepping = legs.some(l => l.stepping);
+  if (!anyStepping){
+    const threshold = creature.speed < 0.05 ? 0.20 : 0.26 + creature.speed * 0.09;
+    let cand = null, worst = threshold;
+    for (const leg of legs){
+      const d = leg.footPos.distanceTo(leg.chosen);
+      if (d > worst){ worst = d; cand = leg; }
+    }
+    if (cand){
+      cand.stepping = true;
+      cand.stepT = 0;
+      cand.from.copy(cand.footPos);
+      cand.to.copy(cand.chosen);
+      const dist = cand.from.distanceTo(cand.to);
+      cand.stepDur = THREE.MathUtils.clamp(dist / (2.4 + creature.speed * 1.7), 0.16, 0.36);
+      cand.lift = 0.14 + Math.min(0.12, dist * 0.2) + Math.max(0, cand.to.y - cand.from.y) * 0.35;
+    }
+  }
+  for (const leg of legs){
+    if (leg.stepping){
+      leg.stepT += dt / leg.stepDur;
+      const k = Math.min(leg.stepT, 1);
+      const ease = k * k * (3 - 2 * k);
+      leg.footPos.lerpVectors(leg.from, leg.to, ease);
+      leg.footPos.y = THREE.MathUtils.lerp(leg.from.y, leg.to.y, ease)
+        + Math.sin(k * Math.PI) * leg.lift;
+      if (k >= 1){ leg.stepping = false; leg.footPos.copy(leg.to); }
+    } else {
+      leg.footPos.y = surfaceHeightAt(leg.footPos.x, leg.footPos.z);
+    }
+  }
+
+  /* --- 体の姿勢（股の高さ・傾き・重心移動・腕振り） --- */
+  const stanceFeet = legs.filter(l => !l.stepping);
+  const supportY = Math.max(...(stanceFeet.length ? stanceFeet : legs).map(l => l.footPos.y));
+  const bob = Math.abs(Math.sin(creature.gaitPhase)) * 0.045 * moveBlend;
+  creature.hipY = damp(creature.hipY, supportY + STAND_H + bob, 11, dt);
+  creature.pos.y = creature.hipY;
+
+  walker.position.set(creature.pos.x, 0, creature.pos.z);
+  walker.rotation.y = creature.heading;
+
+  const swinging = legs.find(l => l.stepping);
+  const shiftTarget = swinging ? -swinging.side * 0.055 : 0;
+  creature.shiftX = damp(creature.shiftX, shiftTarget, 8, dt);
+  bodyG.position.set(creature.shiftX, creature.hipY, 0);
+
+  const slopeF = (surfaceHeightAt(creature.pos.x + fwdX * 0.9, creature.pos.z + fwdZ * 0.9)
+                - surfaceHeightAt(creature.pos.x - fwdX * 0.9, creature.pos.z - fwdZ * 0.9)) / 1.8;
+  const slopeR = (surfaceHeightAt(creature.pos.x + fwdZ * 0.9, creature.pos.z - fwdX * 0.9)
+                - surfaceHeightAt(creature.pos.x - fwdZ * 0.9, creature.pos.z + fwdX * 0.9)) / 1.8;
+  const pitch = -Math.atan(slopeF) * 0.62 + 0.055 * moveBlend;
+  const roll  =  Math.atan(slopeR) * 0.62 + Math.sin(creature.gaitPhase) * 0.045 * moveBlend;
+  bodyG.rotation.x = damp(bodyG.rotation.x, pitch, 7, dt);
+  bodyG.rotation.z = damp(bodyG.rotation.z, roll, 7, dt);
+  walker.updateMatrixWorld(true);
+
+  /* 腕振り：脚と逆位相（右脚が前なら左腕が前）＋待機時の小さな揺れ */
+  const armAmp = 0.38 * moveBlend;
+  const armSwing = Math.sin(creature.gaitPhase) * armAmp + Math.sin(t * 1.4) * 0.035;
+  swingArms(armSwing, -armSwing);
+
+  /* --- IK で脚メッシュ配置 --- */
+  for (const leg of legs){
+    leg.anchor.getWorldPosition(leg.hipWorld);
+    _pole.copy(_fwd); _pole.y = -0.12;
+    solveIK(leg.hipWorld, leg.footPos, _pole, leg.kneePos);
+    placeBone(leg.upper, leg.hipWorld, leg.kneePos);
+    placeBone(leg.lower, leg.kneePos, leg.footPos);
+    leg.kneeMesh.position.copy(leg.kneePos);
+    leg.footMesh.position.copy(leg.footPos);
+    leg.footMesh.position.y += 0.045;
+    leg.footMesh.position.addScaledVector(_fwd, 0.05);
+  }
+
+  /* --- 骨格表示の更新 --- */
+  if (skelGroup.visible){
+    let w = 0;
+    const put = (v) => { skelPos[w++] = v.x; skelPos[w++] = v.y; skelPos[w++] = v.z; };
+    for (const leg of legs){
+      put(leg.hipWorld); put(leg.kneePos);
+      put(leg.kneePos);  put(leg.footPos);
+    }
+    put(legs[0].hipWorld); put(legs[1].hipWorld);
+    const hipC = _hipW.copy(legs[0].hipWorld).add(legs[1].hipWorld).multiplyScalar(0.5); put(hipC);
+    const neckW = new THREE.Vector3(0, HIP_LOCAL_Y + 0.95, 0).applyMatrix4(maru.matrixWorld); put(neckW);
+    put(neckW);
+    const headW = new THREE.Vector3(0, HIP_LOCAL_Y + 1.15, 0).applyMatrix4(maru.matrixWorld); put(headW);
+    skelGeo.attributes.position.needsUpdate = true;
+    let ji = 0;
+    for (const leg of legs){
+      jointMeshes[ji++].position.copy(leg.hipWorld);
+      jointMeshes[ji++].position.copy(leg.kneePos);
+      jointMeshes[ji++].position.copy(leg.footPos);
+    }
+    jointMeshes[ji++].position.copy(hipC);
+    jointMeshes[ji++].position.copy(headW);
+    legs.forEach((leg, i) => {
+      targetMeshes[i].position.copy(leg.chosen).y += 0.05;
+    });
+    /* 足場探索の候補点：合格=シアン、不合格=灰、選択済み=明るいピンク */
+    legs.forEach((leg, li) => {
+      leg.candidates.forEach((c, ci) => {
+        const i3 = (li * FOOT_OFFSETS.length + ci) * 3;
+        candPos[i3] = c.x; candPos[i3 + 1] = c.y + 0.04; candPos[i3 + 2] = c.z;
+        const col = c.chosen ? [1.0, 0.55, 0.65] : c.ok ? [0.45, 0.95, 1.0] : [0.32, 0.32, 0.38];
+        candCol[i3] = col[0]; candCol[i3 + 1] = col[1]; candCol[i3 + 2] = col[2];
+      });
+    });
+    candGeo.attributes.position.needsUpdate = true;
+    candGeo.attributes.color.needsUpdate = true;
+  }
+}
+
+/* ============================================================
+   カメラ
+============================================================ */
+const camTarget = new THREE.Vector3(0, 1.2, 0);
+function updateCamera(dt){
+  if (perfT - lastInteract > 7) camAzT += dt * 0.03;   // 静かなら緩く周回
+  camAz = damp(camAz, camAzT, 6, dt);
+  camEl = damp(camEl, camElT, 6, dt);
+  camDist = damp(camDist, camDistT, 6, dt);
+  const want = _hipW.copy(creature.pos); want.y = creature.hipY + 0.55;
+  camTarget.x = damp(camTarget.x, want.x, 4.5, dt);
+  camTarget.y = damp(camTarget.y, want.y, 4.5, dt);
+  camTarget.z = damp(camTarget.z, want.z, 4.5, dt);
+  const cx = camTarget.x + Math.sin(camAz) * Math.cos(camEl) * camDist;
+  const cz = camTarget.z + Math.cos(camAz) * Math.cos(camEl) * camDist;
+  const cy = camTarget.y + Math.sin(camEl) * camDist;
+  camera.position.set(cx, Math.max(cy, surfaceHeightAt(cx, cz) + 0.7), cz);
+  camera.lookAt(camTarget);
+}
+
+/* ============================================================
+   蛍の更新
+============================================================ */
+function updateFireflies(t){
+  const posAttr = fireflies.geometry.attributes.position;
+  const N = posAttr.count;
+  for (let i = 0; i < N; i++){
+    const bx = fireflyBase[i*4], bz = fireflyBase[i*4+1];
+    const ph = fireflyBase[i*4+2], sp = fireflyBase[i*4+3];
+    const x = bx + Math.sin(t * 0.24 * sp + ph) * 1.6;
+    const z = bz + Math.cos(t * 0.19 * sp + ph * 1.7) * 1.6;
+    const y = surfaceHeightAt(x, z) + 0.7 + Math.sin(t * 0.6 * sp + ph * 2.3) * 0.45 + 0.4;
+    posAttr.setXYZ(i, x, y, z);
+  }
+  posAttr.needsUpdate = true;
+  fireflies.material.opacity = 0.75 + Math.sin(t * 1.3) * 0.25;
+}
+
+/* ============================================================
+   メインループ
+============================================================ */
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  perfT += dt;
+  const t = perfT;
+
+  updateWalker(dt, t);
+  updateFireflies(t);
+
+  /* 移動先リング */
+  if (ringTime < 1.4){
+    ringTime += dt;
+    const k = ringTime / 1.4;
+    ring.material.opacity = 0.9 * (1 - k);
+    const s = 1 + k * 0.7;
+    ring.scale.set(s, s, s);
+  } else {
+    ring.material.opacity = 0;
+  }
+
+  updateCamera(dt);
+  renderer.render(scene, camera);
+}
+
+/* ============================================================
+   撮影モード：仮想クロックで決定論的に進め、指定場面で止める
+============================================================ */
+function runShot(name){
+  const DT = 1 / 30;
+  let steps = 0;
+  const sim = (n) => { for (let i = 0; i < n; i++){ perfT += DT; updateWalker(DT, perfT); steps++; } };
+  const place = (x, z, tx, tz) => {
+    creature.pos.set(x, 0, z);
+    creature.pos.y = surfaceHeightAt(x, z);
+    creature.heading = Math.atan2(tx - x, tz - z);
+    creature.state = 'walk'; creature.stateTime = 0;
+    creature.target.set(tx, 0, tz);
+    const fwd = new THREE.Vector3(Math.sin(creature.heading), 0, Math.cos(creature.heading));
+    const right = new THREE.Vector3(fwd.z, 0, -fwd.x);
+    for (const leg of legs){
+      leg.footPos.copy(creature.pos).addScaledVector(right, leg.side * 0.17);
+      leg.footPos.y = surfaceHeightAt(leg.footPos.x, leg.footPos.z);
+      leg.chosen.copy(leg.footPos);
+      leg.stepping = false;
+    }
+    creature.hipY = Math.max(...legs.map(l => l.footPos.y)) + STAND_H;
+    creature.speed = 0;
+    sim(3);
+  };
+  let camFwd = 3.2, camRight = 2.4, camUp = 1.7;
+  if (name === 'tourtest'){
+    /* 長時間巡回テスト：全ウェイポイントを回れるか検証する */
+    creature.state = 'tour'; creature.tourIndex = 0; creature.stateTime = 0;
+    const seen = new Set();
+    let maxLogX = -Infinity, onLogFrames = 0, minZ = Infinity;
+    for (let i = 0; i < 5400; i++){
+      perfT += DT; updateWalker(DT, perfT);
+      seen.add(creature.tourIndex);
+      if (creature.pos.z < minZ) minZ = creature.pos.z;
+      if (onLog(creature.pos.x, creature.pos.z)){ onLogFrames++; if (creature.pos.x > maxLogX) maxLogX = creature.pos.x; }
+    }
+    window.__shotInfo = { name, steps: 5400, tourSeen: [...seen], minZ, onLogFrames, maxLogX,
+      pos: creature.pos.toArray(), feet: legs.map(l => l.footPos.toArray()) };
+    window.__shotDataURL = '';
+    window.__shotReady = true;
+    return;
+  }
+  if (name === 'flat'){
+    place(4.4, 1.6, -2.0, 5.4);
+    sim(66);
+  } else if (name === 'stairs'){
+    place(-6.0, -10.2, -6.0, -16.6);
+    for (let i = 0; i < 240 && creature.pos.z > -11.55; i++) sim(1);
+    sim(6);
+    camFwd = 2.0; camRight = -3.6; camUp = 1.4;
+  } else if (name === 'bridge'){
+    place(-18.3, 10.2, -8.4, 10.2);
+    for (let i = 0; i < 300 && creature.pos.x < -14.7; i++) sim(1);
+    sim(6);
+    camFwd = 2.4; camRight = 3.4; camUp = 1.5;
+  } else if (name === 'rocks'){
+    place(9.6, -7.8, 13.6, -3.6);
+    sim(100);
+    camFwd = 2.6; camRight = 3.0; camUp = 1.6;
+  }
+  updateFireflies(perfT);
+  /* カメラを被写体の前方寄りに固定 */
+  const fwd = new THREE.Vector3(Math.sin(creature.heading), 0, Math.cos(creature.heading));
+  const right = new THREE.Vector3(fwd.z, 0, -fwd.x);
+  const target = new THREE.Vector3(creature.pos.x, creature.hipY + 0.45, creature.pos.z);
+  camera.position.copy(target)
+    .addScaledVector(fwd, camFwd)
+    .addScaledVector(right, camRight);
+  camera.position.y = target.y + camUp;
+  camera.lookAt(target);
+  renderer.render(scene, camera);
+  window.__shotDataURL = renderer.domElement.toDataURL('image/png');  // 描画直後に取り込む（バッファ消去対策）
+  window.__shotReady = true;
+  window.__shotInfo = {
+    name, steps, pos: creature.pos.toArray(), heading: creature.heading,
+    feet: legs.map(l => l.footPos.toArray())
+  };
+}
+
+if (SHOT) runShot(SHOT);
+else animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

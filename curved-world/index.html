@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Curved World 予想→再実装 実験</title>
+<style>
+:root{--bg:#eef3fb;--panel:#ffffff;--ink:#22303e;--sub:#5f7185;--line:#d5e0ee;--accent:#2f7fd0;color-scheme:light;box-sizing:border-box}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141a22;--panel:#1f2833;--ink:#e8eff7;--sub:#9db0c3;--line:#33445a;--accent:#6db3f2;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#141a22;--panel:#1f2833;--ink:#e8eff7;--sub:#9db0c3;--line:#33445a;--accent:#6db3f2;color-scheme:dark}
+*,*::before,*::after{box-sizing:inherit}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font-family:"Hiragino Sans","Noto Sans JP",sans-serif;display:flex;flex-direction:column}
+header{padding:10px 16px 4px}
+header h1{font-size:17px;margin:0}
+header p{font-size:12.5px;color:var(--sub);margin:4px 0 0}
+#stage{flex:1;min-height:300px;position:relative}
+#stage canvas{display:block;width:100%;height:100%}
+#status{position:absolute;left:0;right:0;top:45%;text-align:center;color:var(--sub);font-size:14px}
+.panel{background:var(--panel);border-top:1px solid var(--line);padding:14px 18px 16px;display:grid;gap:12px;max-width:680px;width:100%;margin:0 auto;border-radius:18px 18px 0 0}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.lbl{font-size:13px;color:var(--sub);min-width:5.5em}
+input[type=range]{flex:1;min-width:140px;accent-color:var(--accent)}
+.val{font-size:13px;font-variant-numeric:tabular-nums;min-width:4em}
+.tg{font:inherit;font-size:13.5px;color:var(--ink);background:transparent;border:1.5px solid var(--line);border-radius:999px;padding:7px 13px;cursor:pointer;min-height:38px}
+.tg[aria-pressed="true"]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 15%,transparent)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#note{font-size:12.5px;color:var(--sub);margin:0;line-height:1.6}
+</style>
+</head>
+<body>
+<header>
+  <h1>Curved World ― アルゴリズム予想 → Web再実装</h1>
+  <p>仮説：頂点シェーダーで「基準点からの距離のべき乗」に比例して頂点をずらす（既定は2乗）。下のUIで仮説の各部品を切り替えて検証できます。</p>
+</header>
+<div id="stage"><p id="status">シーンを生成しています…</p></div>
+<div class="panel">
+  <div class="row"><span class="lbl">曲率 k</span>
+    <input type="range" id="kSlider" min="0" max="0.003" step="0.00005" value="0.0012">
+    <span class="val" id="kVal"></span></div>
+  <div class="row"><span class="lbl">曲げタイプ</span>
+    <button class="tg" data-type="0" aria-pressed="true">下曲げ（円筒）</button>
+    <button class="tg" data-type="1" aria-pressed="false">横曲げ（円筒）</button>
+    <button class="tg" data-type="2" aria-pressed="false">球面（お椀）</button></div>
+  <div class="row"><span class="lbl">距離関数</span>
+    <button class="tg" data-fall="2" aria-pressed="true">d²（2乗）</button>
+    <button class="tg" data-fall="1" aria-pressed="false">d¹（1乗）</button>
+    <button class="tg" data-fall="3" aria-pressed="false">d³（3乗）</button></div>
+  <div class="row"><span class="lbl">法線補正</span>
+    <button class="tg" id="tNormal" aria-pressed="true">ON（解析的に傾ける）</button>
+    <button class="tg" id="tRun" aria-pressed="true">走行 ON</button></div>
+  <p id="note"></p>
+</div>
+
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { createMaruCharacter } from './vendor/maru.js';
+
+const stage = document.getElementById('stage'), status = document.getElementById('status'), note = document.getElementById('note');
+
+// ---------- 曲げシェーダー（仮説の実装） ----------
+// 基準点（キャラ付近 z=0）から前方 (-z) への距離 d に対し、オフセット = k * d^falloff を加える。
+// 法線補正はオフセット関数のヤコビアンの逆転置 (F^-T) を解析的に適用する。
+const bendUniforms = {
+  uK:        { value: 0.0012 },
+  uType:     { value: 0 },     // 0:下 1:横 2:球面
+  uFalloff:  { value: 2 },     // 1,2,3
+  uNormCorr: { value: 1 },
+};
+const BEND_GLSL = /* glsl */`
+  uniform float uK; uniform int uType; uniform int uFalloff; uniform int uNormCorr;
+  float bendFall(float d){ return uFalloff == 1 ? d : (uFalloff == 3 ? d*d*d : d*d); }
+  float bendDeriv(float d){ return uFalloff == 1 ? 1.0 : (uFalloff == 3 ? 3.0*d*d : 2.0*d); }
+  vec3 bendOffset(vec3 wp){
+    float dz = -wp.z;                    // 前方への距離（手前はほぼ0）
+    float dx = wp.x;
+    float fz = bendFall(max(dz, 0.0));
+    if (uType == 0) return vec3(0.0, -uK * fz, 0.0);
+    if (uType == 1) return vec3(-uK * fz, 0.0, 0.0);
+    return vec3(0.0, -uK * (fz + bendFall(abs(dx))), 0.0);
+  }
+  vec3 bendNormal(vec3 n, vec3 wp){
+    if (uNormCorr == 0) return n;
+    float dz = max(-wp.z, 0.0);
+    float s = uK * bendDeriv(dz);        // 前方への傾き量（接平面の勾配）
+    if (uType == 0) return normalize(vec3(n.x, n.y, n.z - s * n.y));
+    if (uType == 1) return normalize(vec3(n.x, n.y, n.z - s * n.x));
+    float sx = uK * bendDeriv(abs(wp.x)) * sign(wp.x);
+    return normalize(vec3(n.x + sx * n.y, n.y, n.z - s * n.y));
+  }
+`;
+function applyBend(mat) {
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, bendUniforms);
+    shader.vertexShader = BEND_GLSL + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <defaultnormal_vertex>', `#include <defaultnormal_vertex>
+        { vec4 bwp = modelMatrix * vec4(position, 1.0);
+          vec3 bwn = bendNormal(normalize(mat3(modelMatrix) * objectNormal), bwp.xyz);
+          transformedNormal = normalize((viewMatrix * vec4(bwn, 0.0)).xyz); }`)
+      .replace('#include <project_vertex>', `
+        vec4 bendWP = modelMatrix * vec4(transformed, 1.0);
+        bendWP.xyz += bendOffset(bendWP.xyz);
+        vec4 mvPosition = viewMatrix * bendWP;
+        gl_Position = projectionMatrix * mvPosition;`);
+  };
+  // onBeforeCompile を使うマテリアル同士のプログラムキャッシュ衝突を避ける
+  mat.customProgramCacheKey = () => 'bend1';
+  return mat;
+}
+const std = (color, opts = {}) => applyBend(new THREE.MeshStandardMaterial({ color, roughness: 0.9, metalness: 0.0, ...opts }));
+
+// ---------- シーン ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+stage.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fc8ee);
+scene.fog = new THREE.Fog(0x9fc8ee, 60, 210);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 500);
+camera.position.set(0, 3.4, 8.5);
+camera.lookAt(0, 1.6, -12);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x88a06a, 1.5));
+const sun = new THREE.DirectionalLight(0xfff2d8, 2.2); sun.position.set(-18, 30, -30); scene.add(sun);
+
+// 地面（草地）：テクスチャをスクロールさせて走行感を出す
+function groundTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#79b657'; g.fillRect(0, 0, 128, 128);
+  g.fillStyle = '#6fae4e';
+  for (let i = 0; i < 260; i++) g.fillRect(Math.random() * 128, Math.random() * 128, 3, 3);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(10, 60);
+  return t;
+}
+const groundTex = groundTexture();
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(90, 260, 24, 160), std(0xffffff, { map: groundTex }));
+ground.rotation.x = -Math.PI / 2; ground.position.z = -105; scene.add(ground);
+
+// 道路：中央線入りのテクスチャ
+function roadTexture() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#4a4f57'; g.fillRect(0, 0, 128, 256);
+  g.fillStyle = '#e8e8e8'; g.fillRect(6, 0, 5, 256); g.fillRect(117, 0, 5, 256);
+  g.fillStyle = '#ffd94d'; g.fillRect(60, 24, 8, 88);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1, 40);
+  return t;
+}
+const roadTex = roadTexture();
+const road = new THREE.Mesh(new THREE.PlaneGeometry(9, 260, 4, 160), std(0xffffff, { map: roadTex }));
+road.rotation.x = -Math.PI / 2; road.position.set(0, 0.02, -105); scene.add(road);
+
+// 両脇のオブジェクト（建物・木）：z方向に並べ、近づいたら奥へ回す
+const SPAN = 230, movers = [];
+const palette = [0xd96f4e, 0x4e79d9, 0xe0b64f, 0x9a6fd0, 0x53b06a, 0xd95f8e];
+function building(x, z, i) {
+  const h = 4 + ((i * 7) % 9);
+  const m = new THREE.Mesh(new THREE.BoxGeometry(4.5, h, 4.5, 1, 1, 3), std(palette[i % palette.length], { roughness: 0.7 }));
+  m.position.set(x, h / 2, z); scene.add(m); movers.push(m);
+}
+function tree(x, z, i) {
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.3, 1.4, 6), std(0x8a5a33));
+  trunk.position.y = 0.7; g.add(trunk);
+  const leaf = new THREE.Mesh(new THREE.ConeGeometry(1.5, 3.4, 8), std(0x3e8e4f));
+  leaf.position.y = 3.0; g.add(leaf);
+  g.position.set(x, 0, z); scene.add(g); movers.push(g);
+}
+for (let i = 0; i < 26; i++) {
+  const z = 8 - i * 9;
+  if (i % 3 === 2) { tree(-8.5, z, i); tree(8.5, z - 4, i); }
+  else { building(-11 - (i % 2) * 3, z, i); building(11 + ((i + 1) % 2) * 3, z - 4, i + 3); }
+}
+
+// キャラ（まる）＋ 楕円の影
+const chara = createMaruCharacter({}, { outline: 0.012, resolution: 0.045 });
+chara.traverse((o) => { if (Array.isArray(o.material)) o.material.forEach(applyBend); else if (o.material) applyBend(o.material); });
+scene.add(chara);
+const blob = new THREE.Mesh(new THREE.CircleGeometry(0.85, 32),
+  new THREE.MeshBasicMaterial({ color: 0x2c4a22, transparent: true, opacity: 0.28 }));
+blob.rotation.x = -Math.PI / 2; blob.position.y = 0.035; blob.scale.y = 0.6; scene.add(blob);
+
+// ---------- UI ----------
+const NOTES = {
+  flat: 'k=0：曲げなし。遠くの建物がそのまま真っ直ぐ並ぶ（比較用）。',
+  down: '下曲げ：遠くが沈み、地平線が丸まる。法線補正 OFF にすると遠くの地面と建物の陰影が「傾いた面に合わない」平坦な明るさになり、曲がり具合が陰影から消える。',
+  side: '横曲げ：世界全体が横へ反る。進行方向の消失点が左右に逃げる。',
+  sph: '球面：x方向にも沈むので両脇の建物が内側に倒れ込み、お椀の底を走る見え方になる。',
+  lin: '距離関数 d¹：沈み方が一定ペースで、曲がり始めが急（折れ線的）。地平線が「丸い」より「傾いた」印象になる。',
+  cube: '距離関数 d³：近くはほぼ平らで、遠くで一気に落ちる。地平線だけが急落する見え方。',
+};
+function updateNote() {
+  const k = bendUniforms.uK.value, t = bendUniforms.uType.value, f = bendUniforms.uFalloff.value;
+  note.textContent = k === 0 ? NOTES.flat
+    : (f === 1 ? NOTES.lin : f === 3 ? NOTES.cube : t === 1 ? NOTES.side : t === 2 ? NOTES.sph : NOTES.down)
+    + (bendUniforms.uNormCorr.value ? '' : ' ※法線補正 OFF 中：陰影は曲げに追随しません。');
+}
+const kSlider = document.getElementById('kSlider'), kVal = document.getElementById('kVal');
+function syncK() { bendUniforms.uK.value = parseFloat(kSlider.value); kVal.textContent = bendUniforms.uK.value.toFixed(4); updateNote(); }
+kSlider.addEventListener('input', syncK); syncK();
+function group(attr, apply) {
+  document.querySelectorAll(`[data-${attr}]`).forEach((b) => b.addEventListener('click', () => {
+    document.querySelectorAll(`[data-${attr}]`).forEach((x) => x.setAttribute('aria-pressed', x === b));
+    apply(parseInt(b.dataset[attr], 10)); updateNote();
+  }));
+}
+group('type', (v) => bendUniforms.uType.value = v);
+group('fall', (v) => bendUniforms.uFalloff.value = v);
+const tN = document.getElementById('tNormal');
+tN.addEventListener('click', () => {
+  const on = bendUniforms.uNormCorr.value === 0;
+  bendUniforms.uNormCorr.value = on ? 1 : 0;
+  tN.setAttribute('aria-pressed', on); tN.textContent = on ? 'ON（解析的に傾ける）' : 'OFF（陰影が追随しない）';
+  updateNote();
+});
+let running = true;
+const tR = document.getElementById('tRun');
+tR.addEventListener('click', () => { running = !running; tR.setAttribute('aria-pressed', running); tR.textContent = running ? '走行 ON' : '走行 OFF'; });
+
+// URLパラメータ（スクリーンショット用）: ?k=0.0025&type=0&fall=2&norm=1&run=0
+const q = new URLSearchParams(location.search);
+if (q.has('k')) { kSlider.value = q.get('k'); syncK(); }
+if (q.has('type')) { bendUniforms.uType.value = parseInt(q.get('type'), 10); document.querySelectorAll('[data-type]').forEach((x) => x.setAttribute('aria-pressed', parseInt(x.dataset.type, 10) === bendUniforms.uType.value)); }
+if (q.has('fall')) { bendUniforms.uFalloff.value = parseInt(q.get('fall'), 10); document.querySelectorAll('[data-fall]').forEach((x) => x.setAttribute('aria-pressed', parseInt(x.dataset.fall, 10) === bendUniforms.uFalloff.value)); }
+if (q.has('norm')) { bendUniforms.uNormCorr.value = parseInt(q.get('norm'), 10); tN.setAttribute('aria-pressed', bendUniforms.uNormCorr.value === 1); }
+if (q.get('run') === '0') { running = false; tR.setAttribute('aria-pressed', false); tR.textContent = '走行 OFF'; }
+updateNote();
+
+// ---------- ループ ----------
+function resize() { const w = stage.clientWidth, h = stage.clientHeight; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); }
+new ResizeObserver(resize).observe(stage); resize();
+const SPEED = 14;
+const clock = new THREE.Clock();
+let frames = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+  if (running) {
+    const dz = SPEED * dt;
+    for (const m of movers) { m.position.z += dz; if (m.position.z > 14) m.position.z -= SPAN; }
+    groundTex.offset.y -= dz / (260 / 60);
+    roadTex.offset.y -= dz / (260 / 40);
+    chara.position.y = Math.abs(Math.sin(t * 9)) * 0.09;
+    chara.rotation.x = 0.06 + Math.sin(t * 9) * 0.02;
+    chara.rotation.z = Math.sin(t * 4.5) * 0.03;
+    blob.position.y = 0.035; blob.material.opacity = 0.28 - chara.position.y * 0.8;
+  }
+  renderer.render(scene, camera);
+  if (++frames === 5) { status.remove(); window.__ready = true; }
+});
+</script>
+</body>
+</html>
