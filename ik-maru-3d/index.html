@@ -25,7 +25,21 @@
   .bar button.on{background:#ffd9a0;color:#2a1e10;border-color:#ffd9a0;font-weight:700}
   .bar .hint{font-size:11.5px;color:rgba(243,237,226,.75);background:rgba(16,14,28,.45);
     border-radius:999px;padding:7px 12px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
-  body.shot .panel, body.shot .bar{display:none}
+  #tunePanel{position:fixed;right:14px;top:14px;z-index:6;width:min(320px,88vw);max-height:calc(100vh - 28px);
+    overflow-y:auto;background:rgba(16,14,28,.72);border:1px solid rgba(255,255,255,.16);border-radius:14px;
+    padding:12px 15px 13px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:none}
+  #tunePanel.open{display:block}
+  #tunePanel .tune-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}
+  #tunePanel .tune-head span{font-size:13.5px;font-weight:700;letter-spacing:.04em}
+  #tunePanel button{appearance:none;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.06);
+    color:#f3ede2;border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer}
+  #tunePanel .tune-row{margin:0 0 10px}
+  #tunePanel .tune-row .tune-label{display:flex;justify-content:space-between;font-size:12px;color:#ddd3c2;margin-bottom:3px}
+  #tunePanel .tune-row .tune-label b{color:#ffd9a0;font-weight:600;font-variant-numeric:tabular-nums}
+  #tunePanel input[type=range]{width:100%;margin:0;accent-color:#ffd9a0}
+  #tunePanel .tune-foot{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-top:4px}
+  #tuneMsg{font-size:11.5px;color:#ffd9a0}
+  body.shot .panel, body.shot .bar, body.shot #tunePanel{display:none}
   #loading{position:fixed;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;
     background:#1a1626;font-size:13.5px;color:#cbbfa9;letter-spacing:.12em}
 </style>
@@ -41,7 +55,21 @@
 
 <div class="bar">
   <button id="skelBtn" type="button">骨格表示</button>
+  <button id="tuneBtn" type="button">パラメータ調整</button>
   <span class="hint">ドラッグ：カメラ回転 ／ ホイール・ピンチ：ズーム ／ 地面タップ：移動先</span>
+</div>
+
+<div id="tunePanel">
+  <div class="tune-head">
+    <span>パラメータ調整</span>
+    <button id="tuneClose" type="button">閉じる</button>
+  </div>
+  <div id="tuneRows"></div>
+  <div class="tune-foot">
+    <button id="tuneCopy" type="button">現在値をJSONでコピー</button>
+    <button id="tuneReset" type="button">初期値に戻す</button>
+    <span id="tuneMsg"></span>
+  </div>
 </div>
 
 <div id="loading">読み込み中…</div>
@@ -658,8 +686,26 @@ creature.pos.y = surfaceHeightAt(0, 0);
 
 /* 脚（メッシュはワールド空間で IK 配置） */
 const L1 = 0.44, L2 = 0.44;               // 大腿・脛の長さ
-const STAND_H = 0.74;                      // 股関節の高さの目安
-const HIP_HALF = 0.15;                     // 股の半間隔（maru の関節位置に合わせる）
+/* ============================================================
+   調整パラメータ（パネルで触る値。初期値＝従来の実装値）
+   URL クエリでも上書きできる（例 ?footFwd=0.2&hipHalf=0.18）
+============================================================ */
+const PARAM_DEFS = [
+  { key:'hipHalf',   label:'股幅（脚の付け根の左右）', min:0.06,  max:0.26, step:0.005, def:0.15 },
+  { key:'standH',    label:'股の高さ',                 min:0.58,  max:0.84, step:0.005, def:0.74 },
+  { key:'footFwd',   label:'足の前後（前＋）',         min:-0.15, max:0.30, step:0.005, def:0.06 },
+  { key:'footUp',    label:'足の上下',                 min:-0.04, max:0.16, step:0.005, def:0.10 },
+  { key:'footSide',  label:'足の左右（外＋）',         min:-0.12, max:0.12, step:0.005, def:0.00 },
+  { key:'footScale', label:'足の大きさ',               min:0.60,  max:1.60, step:0.01,  def:1.00 },
+  { key:'thighR',    label:'太腿の太さ',               min:0.60,  max:1.80, step:0.01,  def:1.00 },
+  { key:'shinR',     label:'脛の太さ',                 min:0.60,  max:1.80, step:0.01,  def:1.00 }
+];
+const params = {};
+for (const d of PARAM_DEFS){
+  const q = parseFloat(Q.get(d.key));
+  params[d.key] = Number.isFinite(q) ? THREE.MathUtils.clamp(q, d.min, d.max) : d.def;
+}
+window.__tuneParams = params;
 const skinMat = (() => {
   const ramp = new THREE.DataTexture(new Uint8Array([200, 232, 255]), 3, 1, THREE.RedFormat);
   ramp.minFilter = ramp.magFilter = THREE.NearestFilter;
@@ -714,7 +760,7 @@ const legDefs = [
 const legs = [];
 for (const def of legDefs){
   const anchor = new THREE.Object3D();
-  anchor.position.set(def.side * HIP_HALF, 0, 0);
+  anchor.position.set(def.side * params.hipHalf, 0, 0);
   bodyG.add(anchor);
   const upperGeo = limbGeometry(0.135, 0.110);   // 大腿：股 0.135 → 膝 0.110
   const lowerGeo = limbGeometry(0.110, 0.104);   // 脛：膝 0.110 → 足首 0.104
@@ -728,7 +774,7 @@ for (const def of legDefs){
   const lowerOl = new THREE.Mesh(lowerGeo, boneOutlineMat);
   const kneeOl  = new THREE.Mesh(kneeGeo, boneOutlineMat);
   const footOl  = new THREE.Mesh(footGeo, footOutlineMat);
-  foot.scale.set(FOOT_R.x, FOOT_R.y, FOOT_R.z);
+  foot.scale.set(FOOT_R.x * params.footScale, FOOT_R.y * params.footScale, FOOT_R.z * params.footScale);
   footOl.scale.copy(foot.scale);
   scene.add(upper, lower, knee, foot, upperOl, lowerOl, kneeOl, footOl);
   legs.push({
@@ -755,7 +801,7 @@ for (const def of legDefs){
     leg.footPos.y = surfaceHeightAt(leg.footPos.x, leg.footPos.z);
     leg.chosen.copy(leg.footPos);
   }
-  creature.hipY = surfaceHeightAt(0, 0) + STAND_H;
+  creature.hipY = surfaceHeightAt(0, 0) + params.standH;
 }
 
 /* 骨格表示 */
@@ -798,6 +844,77 @@ document.getElementById('skelBtn').addEventListener('click', (ev) => {
   ev.currentTarget.classList.toggle('on', skelGroup.visible);
 });
 if (window.__shotSkel) skelGroup.visible = true;
+
+/* ============================================================
+   パラメータ調整パネル（スライダー即時反映／JSONコピー／初期値リセット）
+============================================================ */
+function applyParams(){
+  for (const leg of legs){
+    leg.anchor.position.x = leg.side * params.hipHalf;
+    leg.footMesh.scale.set(
+      FOOT_R.x * params.footScale, FOOT_R.y * params.footScale, FOOT_R.z * params.footScale);
+    leg.footOl.scale.copy(leg.footMesh.scale);
+  }
+}
+{
+  const panel = document.getElementById('tunePanel');
+  const rowsEl = document.getElementById('tuneRows');
+  const msgEl = document.getElementById('tuneMsg');
+  const tuneBtn = document.getElementById('tuneBtn');
+  const inputs = {};
+  for (const d of PARAM_DEFS){
+    const row = document.createElement('div');
+    row.className = 'tune-row';
+    const lab = document.createElement('div');
+    lab.className = 'tune-label';
+    const name = document.createElement('span'); name.textContent = d.label;
+    const val = document.createElement('b'); val.textContent = params[d.key].toFixed(3);
+    lab.append(name, val);
+    const input = document.createElement('input');
+    input.type = 'range'; input.min = d.min; input.max = d.max; input.step = d.step;
+    input.value = params[d.key];
+    input.addEventListener('input', () => {
+      params[d.key] = parseFloat(input.value);
+      val.textContent = params[d.key].toFixed(3);
+      applyParams();
+    });
+    inputs[d.key] = { input, val };
+    row.append(lab, input);
+    rowsEl.appendChild(row);
+  }
+  const syncUI = () => {
+    for (const d of PARAM_DEFS){
+      inputs[d.key].input.value = params[d.key];
+      inputs[d.key].val.textContent = params[d.key].toFixed(3);
+    }
+  };
+  tuneBtn.addEventListener('click', () => {
+    panel.classList.toggle('open');
+    tuneBtn.classList.toggle('on', panel.classList.contains('open'));
+  });
+  document.getElementById('tuneClose').addEventListener('click', () => {
+    panel.classList.remove('open');
+    tuneBtn.classList.remove('on');
+  });
+  document.getElementById('tuneReset').addEventListener('click', () => {
+    for (const d of PARAM_DEFS) params[d.key] = d.def;
+    syncUI(); applyParams();
+    msgEl.textContent = '初期値に戻しました';
+  });
+  document.getElementById('tuneCopy').addEventListener('click', async () => {
+    const text = JSON.stringify(params, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+    msgEl.textContent = 'コピーしました';
+  });
+  if (Q.get('panel') === '1'){ panel.classList.add('open'); tuneBtn.classList.add('on'); }
+  applyParams();
+}
 
 /* ============================================================
    IK（2ボーン、ポールベクトルつき）※元の実験からそのまま
@@ -1094,7 +1211,7 @@ function updateWalker(dt, t){
   const stanceFeet = legs.filter(l => !l.stepping);
   const supportY = Math.max(...(stanceFeet.length ? stanceFeet : legs).map(l => l.footPos.y));
   const bob = Math.abs(Math.sin(creature.gaitPhase)) * 0.045 * moveBlend;
-  creature.hipY = damp(creature.hipY, supportY + STAND_H + bob, 11, dt);
+  creature.hipY = damp(creature.hipY, supportY + params.standH + bob, 11, dt);
   creature.pos.y = creature.hipY;
 
   walker.position.set(creature.pos.x, 0, creature.pos.z);
@@ -1126,11 +1243,17 @@ function updateWalker(dt, t){
     _pole.copy(_fwd); _pole.y = -0.12;
     solveIK(leg.hipWorld, leg.footPos, _pole, leg.kneePos);
     placeBone(leg.upper, leg.hipWorld, leg.kneePos);
+    leg.upper.scale.x *= params.thighR; leg.upper.scale.z *= params.thighR;
     placeBone(leg.lower, leg.kneePos, leg.footPos);
+    leg.lower.scale.x *= params.shinR; leg.lower.scale.z *= params.shinR;
     leg.kneeMesh.position.copy(leg.kneePos);
+    const kneeR = (params.thighR + params.shinR) / 2;
+    leg.kneeMesh.scale.setScalar(kneeR);
+    leg.kneeOl.scale.setScalar(kneeR);
     leg.footMesh.position.copy(leg.footPos);
-    leg.footMesh.position.y += 0.10;
-    leg.footMesh.position.addScaledVector(_fwd, 0.06);
+    leg.footMesh.position.y += params.footUp;
+    leg.footMesh.position.addScaledVector(_fwd, params.footFwd);
+    leg.footMesh.position.addScaledVector(_right, leg.side * params.footSide);
     /* 輪郭線メッシュを本体メッシュに追随させる */
     for (const [mesh, ol] of [[leg.upper, leg.upperOl], [leg.lower, leg.lowerOl]]){
       ol.position.copy(mesh.position);
@@ -1267,7 +1390,7 @@ function runShot(name){
       leg.chosen.copy(leg.footPos);
       leg.stepping = false;
     }
-    creature.hipY = Math.max(...legs.map(l => l.footPos.y)) + STAND_H;
+    creature.hipY = Math.max(...legs.map(l => l.footPos.y)) + params.standH;
     creature.speed = 0;
     sim(3);
   };

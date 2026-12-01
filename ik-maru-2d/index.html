@@ -17,6 +17,17 @@
     border-radius:999px;padding:7px 14px;font-size:12.5px;cursor:pointer}
   .panel button.on{background:#ffd94d;color:#191c26;border-color:#ffd94d;font-weight:600}
   .hint{position:fixed;left:14px;bottom:12px;z-index:5;font-size:11.5px;color:#7e93ad;pointer-events:none}
+  #adjPanel{position:fixed;right:12px;top:54px;z-index:7;width:248px;background:rgba(19,26,43,.94);
+    border:1px solid #2a3752;border-radius:12px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+  #adjPanel[hidden]{display:none}
+  .adjRow{margin:0 0 10px}
+  .adjHead{display:flex;justify-content:space-between;font-size:12px;color:#c8d4e4;margin-bottom:3px}
+  .adjVal{font-variant-numeric:tabular-nums;color:#ffd94d}
+  .adjRow input[type=range]{width:100%;margin:0;accent-color:#ffd94d}
+  .adjBtns{display:flex;gap:8px;margin-top:2px}
+  .adjBtns button{flex:1;background:#171f30;color:#eef2f7;border:1px solid #2a3752;border-radius:8px;
+    padding:6px 8px;font-size:12px;cursor:pointer}
+  #adjMsg{font-size:11px;color:#8fd18a;min-height:14px;margin-top:6px}
 </style>
 </head>
 <body>
@@ -26,7 +37,16 @@
   <p>キーフレームなし。2ボーンIK＋着地点の手続き生成だけで歩く、被験体「まる」。</p>
 </div>
 <div class="panel">
+  <button id="adjBtn" type="button">調整パネル</button>
   <button id="skelBtn" type="button">骨格表示</button>
+</div>
+<div id="adjPanel" hidden>
+  <div class="adjRows"></div>
+  <div class="adjBtns">
+    <button id="adjCopy" type="button">JSONをコピー</button>
+    <button id="adjReset" type="button">リセット</button>
+  </div>
+  <div id="adjMsg"></div>
 </div>
 <div class="hint">近づくと寄ってくる／タップすると驚いて逃げる</div>
 
@@ -62,6 +82,47 @@ const PARAMS = {
   hornLen: 25, hornTilt: 0.22,
   armL1: 21, armL2: 19       // upper arm / forearm (short arms)
 };
+
+/* ---------------- user-adjustable part placement (panel) ----------------
+   Defaults are exactly the values the implementation used before the
+   panel existed, so the untouched demo looks and walks identically.
+   hipOff per leg is derived every step as:
+     hipFwd + (near ? +hipSpread : -hipSpread)      (was fixed +4 / -4)
+   The foot offsets move the drawn foot ellipse relative to the ankle
+   point (fx, fy): centre = (fx + facing * footFwd, fy - footUp). */
+const ADJ = {
+  hipFwd: 0,        // hip joint front/back shift (both legs, along facing)
+  hipDown: 0,       // hip joint up/down shift (+ = lower)
+  hipSpread: 4,     // hip width: near/far hip offset magnitude
+  footFwd: 5,       // foot front/back offset from the ankle
+  footUp: 4,        // foot height above the ankle point
+  footScale: 1      // foot size multiplier
+};
+/* slider definitions shared by the panel UI and the JSON export.
+   legL1 / legL2 write straight into PARAMS (the sim reads them live). */
+const PANEL_DEFS = [
+  { key: 'hipFwd',    label: '股関節 前後',   min: -12, max: 12,  step: 0.5,  def: 0,
+    get: () => ADJ.hipFwd,    set: v => { ADJ.hipFwd = v; } },
+  { key: 'hipDown',   label: '股関節 上下',   min: -10, max: 14,  step: 0.5,  def: 0,
+    get: () => ADJ.hipDown,   set: v => { ADJ.hipDown = v; } },
+  { key: 'hipSpread', label: '股の開き',     min: 0,   max: 14,  step: 0.5,  def: 4,
+    get: () => ADJ.hipSpread, set: v => { ADJ.hipSpread = v; } },
+  { key: 'footFwd',   label: '足 前後',       min: -8,  max: 20,  step: 0.5,  def: 5,
+    get: () => ADJ.footFwd,   set: v => { ADJ.footFwd = v; } },
+  { key: 'footUp',    label: '足 上下',       min: 0,   max: 12,  step: 0.5,  def: 4,
+    get: () => ADJ.footUp,    set: v => { ADJ.footUp = v; } },
+  { key: 'footScale', label: '足の大きさ',   min: 0.6, max: 1.8, step: 0.05, def: 1,
+    get: () => ADJ.footScale, set: v => { ADJ.footScale = v; } },
+  { key: 'legL1',     label: '太腿の長さ',   min: 26,  max: 50,  step: 1,    def: 38,
+    get: () => PARAMS.legL1,  set: v => { PARAMS.legL1 = v; } },
+  { key: 'legL2',     label: '脛の長さ',     min: 26,  max: 50,  step: 1,    def: 38,
+    get: () => PARAMS.legL2,  set: v => { PARAMS.legL2 = v; } }
+];
+function currentAdjustValues(){
+  const o = {};
+  for (const d of PANEL_DEFS) o[d.key] = parseFloat(d.get().toFixed(2));
+  return o;
+}
 
 const VW = 1280, VH = 720;
 const cv = document.getElementById('cv');
@@ -204,8 +265,9 @@ function torsoAxis(){
 }
 function hipPos(leg){
   const ax = torsoAxis();
-  // hips sit slightly along the ground-facing axis from the body centre
-  return { x: creature.x + leg.hipOff * creature.facing, y: creature.y + 2 };
+  // hips sit slightly along the ground-facing axis from the body centre;
+  // the vertical seat (2 + ADJ.hipDown) is adjustable from the panel
+  return { x: creature.x + leg.hipOff * creature.facing, y: creature.y + 2 + ADJ.hipDown };
 }
 function neckPos(){
   const ax = torsoAxis();
@@ -256,6 +318,8 @@ function step(dt){
 
   /* --- footholds --- */
   for (const leg of legs){
+    /* hip attachment follows the panel values (front/back + spread) */
+    leg.hipOff = ADJ.hipFwd + (leg.side === 'near' ? ADJ.hipSpread : -ADJ.hipSpread);
     const hip = hipPos(leg);
     leg.hipX = hip.x; leg.hipY = hip.y;
     const strideBias = Math.abs(C.vx) > 12 ? 5 * C.facing : leg.stagger * C.facing;
@@ -278,12 +342,15 @@ function step(dt){
   else supportY = (legs[0].fy + legs[1].fy) / 2;
   const totalLeg = P.legL1 + P.legL2;
   const reachR = totalLeg * (steppingLeg ? 0.962 : 0.98);
+  /* floor for the vertical reach below; proportional to the leg total
+     (was a fixed 58 at total 76) so shortened panel legs still solve */
+  const minReach = totalLeg * 0.76;
   let hipJointY = null;   // highest hip-joint Y every planted foot can reach
   if (!C.airborne && planted.length){
     hipJointY = -Infinity;
     for (const leg of planted){
       const dx = leg.fx - (C.x + leg.hipOff * C.facing);
-      const reach = Math.sqrt(Math.max(58 * 58, reachR * reachR - dx * dx));
+      const reach = Math.sqrt(Math.max(minReach * minReach, reachR * reachR - dx * dx));
       hipJointY = Math.max(hipJointY, leg.fy - reach);
     }
   }
@@ -294,8 +361,8 @@ function step(dt){
     const landY = groundY(C.x) - (totalLeg * 0.98 + 2);
     if (C.y >= landY && C.vy > 0){ C.y = landY; C.vy = 0; C.airborne = false; }
   } else {
-    /* hip joint sits 2px below the body centre (see hipPos) */
-    const restY = (hipJointY !== null ? hipJointY - 2 : supportY - P.hipH) + bob;
+    /* hip joint sits (2 + ADJ.hipDown) px below the body centre (see hipPos) */
+    const restY = (hipJointY !== null ? hipJointY - (2 + ADJ.hipDown) : supportY - P.hipH) + bob;
     C.y += (restY - C.y) * Math.min(1, 11 * dt);
   }
 
@@ -394,6 +461,62 @@ const skelBtn = document.getElementById('skelBtn');
 if (skelBtn && skelBtn.addEventListener) skelBtn.addEventListener('click', () => {
   showSkeleton = !showSkeleton;
   skelBtn.classList.toggle('on', showSkeleton);
+});
+
+/* ---------------- adjustment panel wiring ----------------
+   Sliders write straight into ADJ / PARAMS, which step() and
+   buildPrims() read every frame, so changes apply live mid-walk.
+   The extra draw() on input refreshes the frozen still in demo
+   mode; in the live loop it is a harmless duplicate frame. */
+function fmtVal(v){ return String(parseFloat(v.toFixed(2))); }
+const adjBtn = document.getElementById('adjBtn');
+const adjPanel = document.getElementById('adjPanel');
+const adjMsg = document.getElementById('adjMsg');
+for (const d of PANEL_DEFS){
+  const row = document.createElement('div'); row.className = 'adjRow';
+  const head = document.createElement('div'); head.className = 'adjHead';
+  const lab = document.createElement('span'); lab.textContent = d.label;
+  const val = document.createElement('span'); val.className = 'adjVal'; val.textContent = fmtVal(d.get());
+  head.appendChild(lab); head.appendChild(val);
+  const inp = document.createElement('input');
+  inp.type = 'range'; inp.min = d.min; inp.max = d.max; inp.step = d.step; inp.value = d.get();
+  inp.dataset.key = d.key;
+  inp.addEventListener('input', () => {
+    d.set(parseFloat(inp.value));
+    val.textContent = fmtVal(d.get());
+    adjMsg.textContent = '';
+    draw();
+  });
+  d._input = inp; d._val = val;
+  row.appendChild(head); row.appendChild(inp);
+  adjPanel.querySelector('.adjRows').appendChild(row);
+}
+adjBtn.addEventListener('click', () => {
+  const open = adjPanel.hidden;
+  adjPanel.hidden = !open;
+  adjBtn.classList.toggle('on', open);
+});
+document.getElementById('adjReset').addEventListener('click', () => {
+  for (const d of PANEL_DEFS){
+    d.set(d.def);
+    d._input.value = d.def;
+    d._val.textContent = fmtVal(d.def);
+  }
+  adjMsg.textContent = '初期値に戻しました';
+  draw();
+});
+document.getElementById('adjCopy').addEventListener('click', async () => {
+  const text = JSON.stringify(currentAdjustValues(), null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    adjMsg.textContent = 'JSONをコピーしました';
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); adjMsg.textContent = 'JSONをコピーしました'; }
+    catch (e2) { adjMsg.textContent = 'コピーできませんでした'; }
+    ta.remove();
+  }
 });
 
 function draw(){
@@ -576,7 +699,8 @@ function buildPrims(){
     const c = COL.skin;
     cap(leg.hipX, leg.hipY, leg.kneeX, leg.kneeY, far ? 10 : 10.5, c);   // thigh
     cap(leg.kneeX, leg.kneeY, leg.fx, leg.fy - 3, far ? 8 : 8.5, c);    // shin
-    ell(leg.fx + f * 5, leg.fy - 4, 13.5, 6.8, c);                      // foot
+    ell(leg.fx + f * ADJ.footFwd, leg.fy - ADJ.footUp,
+        13.5 * ADJ.footScale, 6.8 * ADJ.footScale, c);                // foot (panel-adjustable)
   };
   const armPrims = (arm) => {
     const c = COL.skin;
@@ -849,7 +973,8 @@ if (demo){
 
 /* debug/test hook */
 window.__IKM = {
-  creature, legs, arms, groundY, PARAMS,
+  creature, legs, arms, groundY, PARAMS, ADJ,
+  adjust: currentAdjustValues,
   stepOnce(dt){ step(dt); draw(); },
   setPointer(x, y){ pointer.x = x; pointer.y = y; pointer.active = true; },
   tap(x, y){ startle(x, y); },
