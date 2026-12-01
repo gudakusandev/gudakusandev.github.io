@@ -687,16 +687,16 @@ creature.pos.y = surfaceHeightAt(0, 0);
 /* 脚（メッシュはワールド空間で IK 配置） */
 const L1 = 0.44, L2 = 0.44;               // 大腿・脛の長さ
 /* ============================================================
-   調整パラメータ（パネルで触る値。初期値＝従来の実装値）
+   調整パラメータ（パネルで触る値。初期値＝たくが実ページで決めた値 2026-12-01）
    URL クエリでも上書きできる（例 ?footFwd=0.2&hipHalf=0.18）
 ============================================================ */
 const PARAM_DEFS = [
   { key:'hipHalf',   label:'股幅（脚の付け根の左右）', min:0.06,  max:0.26, step:0.005, def:0.15 },
   { key:'standH',    label:'股の高さ',                 min:0.58,  max:0.84, step:0.005, def:0.74 },
-  { key:'footFwd',   label:'足の前後（前＋）',         min:-0.15, max:0.30, step:0.005, def:0.06 },
-  { key:'footUp',    label:'足の上下',                 min:-0.04, max:0.16, step:0.005, def:0.12 },
+  { key:'footFwd',   label:'足の前後（前＋）',         min:-0.15, max:0.30, step:0.005, def:0.15 },
+  { key:'footUp',    label:'足の上下',                 min:-0.04, max:0.16, step:0.005, def:0.02 },
   { key:'footSide',  label:'足の左右（外＋）',         min:-0.12, max:0.12, step:0.005, def:0.00 },
-  { key:'footScale', label:'足の大きさ',               min:0.60,  max:1.60, step:0.01,  def:1.00 },
+  { key:'footScale', label:'足の大きさ',               min:0.60,  max:1.60, step:0.01,  def:0.80 },
   { key:'thighR',    label:'太腿の太さ',               min:0.60,  max:1.80, step:0.01,  def:1.00 },
   { key:'shinR',     label:'脛の太さ',                 min:0.60,  max:1.80, step:0.01,  def:1.00 }
 ];
@@ -776,7 +776,9 @@ function footGeometry(){
   return geo;
 }
 /* 整形後の足の実寸（FOOT_R 倍）：裏は中心から 0.12 下、甲の最高点（足首付近）は
-   中心から約 0.126 上、つま先・踵では約 0.03 上。足裏が地面に着く中心高さ = 0.12 = footUp の初期値 */
+   中心から約 0.126 上、つま先・踵では約 0.03 上。足裏がちょうど地面に着く中心高さは
+   0.12 × footScale（footScale 0.8 なら 0.096）。footUp の初期値 0.02 はたくの決定値で、
+   その分だけ足裏が地面側に寄る（沈み込みは shots/front.png で目視確認済み） */
 
 const legDefs = [
   { name:'L', side:-1 },
