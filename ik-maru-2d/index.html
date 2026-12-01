@@ -54,8 +54,9 @@ const PARAMS = {
     ink:      '#2a2128',   // maru.js ink (eyes / outlines)
     horn:     '#fff3d6'    // single horn
   },
-  legL1: 38, legL2: 38,     // thigh / shin (total 76 vs hipH 62: knees stay bent)
-  hipH: 62,                  // hip height above the support foot
+  legL1: 38, legL2: 38,     // thigh / shin (total 76)
+  hipH: 62,                  // fallback hip height only; the live hip height is
+                             // solved per-frame from the support foot (see step())
   torsoLen: 46,              // hip -> neck
   headR: 33,                 // big round head
   hornLen: 25, hornTilt: 0.22,
@@ -262,21 +263,39 @@ function step(dt){
     leg.homeY = groundY(leg.homeX);
   }
 
-  /* --- body height from the support foot/feet --- */
+  /* --- body height: solved dynamically from the support foot/feet ---
+     The hip rides as high as the most constrained planted foot allows,
+     so the support leg(s) reach ~98% extension when standing / walking
+     slowly (100% would hit the IK singularity and flip the knee, hence
+     the cap). While one foot is stepping the target relaxes to ~96% so
+     the stepping leg keeps some slack. Fixed hipH (62 vs leg total 76)
+     used to keep the knees permanently bent. */
   const steppingLeg = legs.find(l => l.stepping);
   const planted = legs.filter(l => !l.stepping);
   let supportY;
   if (C.airborne) supportY = null;
   else if (planted.length) supportY = planted.reduce((s, l) => s + l.fy, 0) / planted.length;
   else supportY = (legs[0].fy + legs[1].fy) / 2;
+  const totalLeg = P.legL1 + P.legL2;
+  const reachR = totalLeg * (steppingLeg ? 0.962 : 0.98);
+  let hipJointY = null;   // highest hip-joint Y every planted foot can reach
+  if (!C.airborne && planted.length){
+    hipJointY = -Infinity;
+    for (const leg of planted){
+      const dx = leg.fx - (C.x + leg.hipOff * C.facing);
+      const reach = Math.sqrt(Math.max(58 * 58, reachR * reachR - dx * dx));
+      hipJointY = Math.max(hipJointY, leg.fy - reach);
+    }
+  }
   const bob = Math.sin(C.walkPhase * 2) * 2.2 * speedN - (steppingLeg ? 1.5 : 0);
   if (C.airborne){
     C.vy += 1650 * dt;
     C.y += C.vy * dt;
-    const landY = groundY(C.x) - P.hipH;
+    const landY = groundY(C.x) - (totalLeg * 0.98 + 2);
     if (C.y >= landY && C.vy > 0){ C.y = landY; C.vy = 0; C.airborne = false; }
   } else {
-    const restY = supportY - P.hipH + bob;
+    /* hip joint sits 2px below the body centre (see hipPos) */
+    const restY = (hipJointY !== null ? hipJointY - 2 : supportY - P.hipH) + bob;
     C.y += (restY - C.y) * Math.min(1, 11 * dt);
   }
 
@@ -295,8 +314,11 @@ function step(dt){
   C.neckX = neck.x; C.neckY = neck.y;
   C.headLean = C.lean * 0.45;
   const hax = { x: Math.sin(C.headLean * C.facing), y: -Math.cos(C.headLean * C.facing) };
-  C.headX = neck.x + hax.x * (P.headR * 0.82);
-  C.headY = neck.y + hax.y * (P.headR * 0.82);
+  /* 0.88 (was 0.82): the head sits a touch higher so its SDF only
+     overlaps the torso around the neck — part of the head/torso
+     separation in buildPrims */
+  C.headX = neck.x + hax.x * (P.headR * 0.88);
+  C.headY = neck.y + hax.y * (P.headR * 0.88);
 
   /* --- legs: stepping (one at a time; the other supports) --- */
   const anyStepping = legs.some(l => l.stepping);
@@ -317,7 +339,9 @@ function step(dt){
       const dist = Math.hypot(leg.homeX - leg.fx, leg.homeY - leg.fy);
       const thresh = 20 + speedN * 13;
       const hipDist = Math.hypot(leg.fx - leg.hipX, leg.fy - leg.hipY);
-      const emergency = hipDist > (P.legL1 + P.legL2) * 0.97 || dist > thresh * 2.2;
+      /* the body now rides at ~98% extension, so the emergency threshold
+         must sit above that (0.97 would fire constantly) */
+      const emergency = hipDist > (P.legL1 + P.legL2) * 0.995 || dist > thresh * 2.2;
       const otherStepping = legs.some(l => l !== leg && l.stepping);
       if ((dist > thresh || emergency) && (!otherStepping || emergency)){
         leg.stepping = true;
@@ -328,7 +352,9 @@ function step(dt){
         leg.stepH = 10 + dist * 0.32;
       }
     }
-    const ik = solveIK(leg.hipX, leg.hipY, leg.fx, leg.fy, P.legL1, P.legL2, C.facing);
+    /* knees bow toward the facing direction: for a downward leg the
+       solver's perpendicular points backward, so the sign is -facing */
+    const ik = solveIK(leg.hipX, leg.hipY, leg.fx, leg.fy, P.legL1, P.legL2, -C.facing);
     leg.kneeX = ik.kx; leg.kneeY = ik.ky;
     leg.fx = ik.fx; leg.fy = ik.fy;
     const gy2 = groundY(leg.fx);
@@ -338,7 +364,7 @@ function step(dt){
   /* --- arms: pendulum swing opposite the same-side leg; flail when startled --- */
   const ax = torsoAxis();
   for (const arm of arms){
-    arm.shX = C.x + ax.x * (P.torsoLen * 0.80) + (arm.side === 'near' ? 3 : -3) * C.facing;
+    arm.shX = C.x + ax.x * (P.torsoLen * 0.80) + (arm.side === 'near' ? 10 : -3) * C.facing;
     arm.shY = C.y + ax.y * (P.torsoLen * 0.80) + 4;
     let tx, ty;
     if (C.surpriseT > 0 || C.airborne){
@@ -346,12 +372,18 @@ function step(dt){
       tx = arm.shX + C.facing * (arm.side === 'near' ? 14 : 6);
       ty = arm.shY - 26;
     } else {
+      /* hang along the front of the belly: the hand target sits low
+         and forward enough that the forearm crosses the torso's
+         outline and the hand pokes out of the silhouette for the
+         whole swing range (with the old +5 / +24 target the arm
+         stayed inside the torso's width and read as a chest bump) */
       const phase = C.walkPhase + (arm.side === 'near' ? 0 : Math.PI);
-      const swing = Math.sin(phase) * 11 * speedN;
-      tx = arm.shX + C.facing * (5 + swing) ;
-      ty = arm.shY + 24 + Math.cos(phase) * 2.5 * speedN;
+      const swing = Math.sin(phase) * 6 * speedN;
+      tx = arm.shX + C.facing * (15 + swing);
+      ty = arm.shY + 31 + Math.cos(phase) * 2.5 * speedN;
     }
-    const ik = solveIK(arm.shX, arm.shY, tx, ty, P.armL1, P.armL2, -C.facing);
+    /* elbows bow backward (+facing), unlike the knees (-facing) */
+    const ik = solveIK(arm.shX, arm.shY, tx, ty, P.armL1, P.armL2, C.facing);
     arm.ex = ik.kx; arm.ey = ik.ky; arm.hx = ik.fx; arm.hy = ik.fy;
   }
 }
@@ -390,13 +422,11 @@ function draw(){
   drawGround();
   drawTufts();
 
-  /* maru: far arm, far leg, torso, head, near leg, near arm */
-  drawArm(arms[0], true);
-  drawLeg(legs[0], true);
-  drawTorso();
-  drawHead();
-  drawLeg(legs[1], false);
-  drawArm(arms[1], false);
+  /* maru: one SDF metaball field (all parts smooth-min blended, so the
+     legs melt into the torso instead of reading as separate sticks),
+     then face decals on top */
+  drawMaruSDF();
+  drawFace();
 
   if (showSkeleton) drawSkeleton();
 }
@@ -449,103 +479,267 @@ function drawTufts(){
   }
 }
 
-function drawLeg(leg, far){
-  const P = PARAMS, col = far ? P.colors.skinFar : P.colors.skinShade;
-  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  ctx.strokeStyle = col; ctx.lineWidth = far ? 11 : 12;
-  ctx.beginPath(); ctx.moveTo(leg.hipX, leg.hipY); ctx.lineTo(leg.kneeX, leg.kneeY); ctx.stroke();
-  ctx.lineWidth = far ? 9 : 10;
-  ctx.beginPath(); ctx.moveTo(leg.kneeX, leg.kneeY); ctx.lineTo(leg.fx, leg.fy); ctx.stroke();
-  /* rounded foot, pointing forward */
-  ctx.fillStyle = col;
-  ctx.beginPath();
-  ctx.ellipse(leg.fx + creature.facing * 4, leg.fy - 2.5, 9, 5, 0, 0, 6.2832);
-  ctx.fill();
+/* ============================================================
+   SDF metaball rendering (same idea as the 3D maru.js):
+   every part is a 2D SDF primitive; the silhouette is the
+   smooth-min union of all of them, evaluated on a low-res grid
+   around the creature and upscaled. Seams between legs / torso
+   melt together, so nothing reads as a separate stick — but the
+   head joins the body through a deliberately weak blend, so it
+   keeps its own readable ball shape (see the SMIN_K_* note).
+   Fill colour comes from the nearest primitive, but every body
+   part shares the one skin colour (only the horn differs), so no
+   colour seams appear; the ink outline is the band 0 <= d < OUTLINE.
+   ============================================================ */
+function hexRgb(hex){
+  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+}
+const COL = {
+  skin: hexRgb(PARAMS.colors.skin),
+  shade: hexRgb(PARAMS.colors.skinShade),
+  far: hexRgb(PARAMS.colors.skinFar),
+  horn: hexRgb(PARAMS.colors.horn),
+  ink: hexRgb(PARAMS.colors.ink)
+};
+/* smooth-min blend radii, per part group. Legs/arms melt into the
+   torso strongly (K_BODY) and the head parts melt among themselves
+   (K_HEAD), but head <-> body uses a deliberately weak K_NECK so the
+   union keeps a neck pinch and the head reads as its own ball
+   instead of melting into a column. */
+const SMIN_K_BODY = 8.5;
+const SMIN_K_HEAD = 5.0;
+const SMIN_K_NECK = 3.0;
+const OUTLINE_W = 2.1;    // ink band width in field units
+
+function smin(a, b, k){
+  const h = Math.max(0, Math.min(1, 0.5 + 0.5 * (b - a) / k));
+  return b + (a - b) * h - k * h * (1 - h);
+}
+function primDist(p, px, py){
+  if (p.t === 0){                                   /* circle */
+    const dx = px - p.x, dy = py - p.y;
+    return Math.sqrt(dx * dx + dy * dy) - p.r;
+  }
+  if (p.t === 1){                                   /* capsule */
+    const vx = p.x2 - p.x1, vy = p.y2 - p.y1;
+    const wx = px - p.x1, wy = py - p.y1;
+    const len2 = vx * vx + vy * vy;
+    let t = len2 > 0 ? (wx * vx + wy * vy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const dx = wx - vx * t, dy = wy - vy * t;
+    return Math.sqrt(dx * dx + dy * dy) - p.r;
+  }
+  if (p.t === 3){                                   /* head: sphere widened toward
+                                                       the bottom, mirroring the 3D
+                                                       headWidth/bottomBulge. Width
+                                                       scale runs 1 -> 1+B between
+                                                       0.5R above and 0.7R below
+                                                       centre (screen y is down, so
+                                                       u = dy/r runs -1 top..+1
+                                                       bottom). Same *0.8 distance
+                                                       scale as the 3D head SDF. */
+    const dy = py - p.y;
+    const u = dy / p.r;
+    let t = (u + 0.5) / 1.2;
+    t = Math.max(0, Math.min(1, t));
+    const sm = t * t * (3 - 2 * t);
+    const s = 1 + p.B * sm;
+    const dx = px - p.x;
+    return (Math.sqrt((dx / s) * (dx / s) + dy * dy) - p.r) * 0.8;
+  }
+  /* ellipse (approx. SDF, iq) */
+  const qx = (px - p.x) / p.rx, qy = (py - p.y) / p.ry;
+  const k0 = Math.sqrt(qx * qx + qy * qy);
+  const ex = (px - p.x) / (p.rx * p.rx), ey = (py - p.y) / (p.ry * p.ry);
+  const k1 = Math.sqrt(ex * ex + ey * ey);
+  return k1 > 1e-6 ? k0 * (k0 - 1) / k1 : -Math.min(p.rx, p.ry);
 }
 
-function drawArm(arm, far){
-  const P = PARAMS, col = far ? P.colors.skinFar : P.colors.skin;
-  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  ctx.strokeStyle = col; ctx.lineWidth = far ? 8 : 9;
-  ctx.beginPath(); ctx.moveTo(arm.shX, arm.shY); ctx.lineTo(arm.ex, arm.ey); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(arm.ex, arm.ey); ctx.lineTo(arm.hx, arm.hy); ctx.stroke();
-  ctx.fillStyle = col;
-  ctx.beginPath(); ctx.arc(arm.hx, arm.hy, far ? 4.4 : 5, 0, 6.2832); ctx.fill();
+function buildPrims(){
+  const C = creature, P = PARAMS, f = C.facing;
+  const prims = [];
+  /* g: 0 = body group, 1 = head group (see the SMIN_K_* note).
+     bx/by: shape bbox, used by the field loop's exact early-out. */
+  const circ = (x, y, r, c, g) => prims.push({ t: 0, x, y, r, c, g: g || 0, bx0: x - r, bx1: x + r, by0: y - r, by1: y + r });
+  const cap  = (x1, y1, x2, y2, r, c, g) => prims.push({ t: 1, x1, y1, x2, y2, r, c, g: g || 0,
+    bx0: Math.min(x1, x2) - r, bx1: Math.max(x1, x2) + r, by0: Math.min(y1, y2) - r, by1: Math.max(y1, y2) + r });
+  const ell  = (x, y, rx, ry, c, g) => prims.push({ t: 2, x, y, rx, ry, c, g: g || 0, bx0: x - rx, bx1: x + rx, by0: y - ry, by1: y + ry });
+  const headp = (x, y, r, B, c, g) => prims.push({ t: 3, x, y, r, B, c, g: g || 0,
+    bx0: x - r * (1 + B), bx1: x + r * (1 + B), by0: y - r, by1: y + r });
+
+  /* every body part is filled with the same skin colour as the
+     torso/head — no per-part shade switching (the legs used to be
+     green-shaded, which read as a different material and left a
+     wavy colour boundary where the nearest primitive changed).
+     Only the horn keeps its own colour. */
+  const legPrims = (leg, far) => {
+    const c = COL.skin;
+    cap(leg.hipX, leg.hipY, leg.kneeX, leg.kneeY, far ? 10 : 10.5, c);   // thigh
+    cap(leg.kneeX, leg.kneeY, leg.fx, leg.fy - 3, far ? 8 : 8.5, c);    // shin
+    ell(leg.fx + f * 5, leg.fy - 4, 13.5, 6.8, c);                      // foot
+  };
+  const armPrims = (arm) => {
+    const c = COL.skin;
+    cap(arm.shX, arm.shY, arm.ex, arm.ey, 6, c);
+    cap(arm.ex, arm.ey, arm.hx, arm.hy, 5.5, c);
+    circ(arm.hx, arm.hy, 6, c);                                         // hand
+  };
+
+  /* the far-side arm is deliberately not drawn (its IK still runs,
+     it just contributes no primitives) */
+  legPrims(legs[0], true);
+  /* torso: capsule hip -> neck. The top endpoint stops well below
+     the neck (and the head is lifted a little, see step()) so the
+     head group and torso only overlap around a narrow neck zone;
+     combined with the weak K_NECK blend the silhouette pinches
+     there instead of forming one column. */
+  cap(C.x, C.y + 8, C.neckX, C.neckY + 18, 21, COL.skin);
+  /* head group: one bottom-bulged sphere (3D bottomBulge = 0.20, the
+     v2 value). The old second circle (r 0.80R at +0.30R) sat inside
+     the main circle's width at its own height, so the bulge never
+     showed in the silhouette; the width-modulated sphere puts the
+     widest point below centre, like the 3D head. */
+  headp(C.headX, C.headY, P.headR, 0.20, COL.skin, 1);
+  /* horn: capsule + tip circle (tapered look), leaning forward */
+  const tiltA = (C.headLean + P.hornTilt) * f;
+  const baseX = C.headX - Math.sin(C.headLean * f) * P.headR * 0.15;
+  const baseY = C.headY - P.headR * 0.88;
+  const tipX = baseX + Math.sin(tiltA) * P.hornLen;
+  const tipY = baseY - Math.cos(tiltA) * P.hornLen;
+  cap(baseX, baseY, tipX, tipY, 4.6, COL.horn, 1);
+  circ(baseX, baseY, 6.4, COL.horn, 1);
+  circ(tipX, tipY, 2.4, COL.horn, 1);
+  legPrims(legs[1], false);
+  armPrims(arms[1]);
+  return prims;
 }
 
-function drawTorso(){
-  const C = creature, P = PARAMS;
+const FIELD_CELL = 1.5;   // field grid pitch (virtual px). 2.0 stair-stepped
+                          // the outline; 1.5 + distance-based AA on both
+                          // outline boundaries reads smooth. Measured
+                          // step+draw cost (headless, software rendering):
+                          // cell 1.25 = 18.7ms, 1.5 = 14.9ms, 2.0 = 10.4ms
+                          // per frame — 1.5 is the finest that stays inside
+                          // the 16.7ms / 60fps budget even there. The field
+                          // only covers the creature's bbox.
+const fieldCv = document.createElement('canvas');
+const fieldCtx = fieldCv.getContext('2d');
+let fieldImg = null;
+
+function drawMaruSDF(){
+  const C = creature;
+  const BW = 190, BH = 252;
+  const x0 = Math.floor(C.x - BW / 2), y0 = Math.floor(C.y - 150);
+  const gw = Math.ceil(BW / FIELD_CELL), gh = Math.ceil(BH / FIELD_CELL);
+  if (fieldCv.width !== gw || fieldCv.height !== gh){
+    fieldCv.width = gw; fieldCv.height = gh;
+    fieldImg = fieldCtx.createImageData(gw, gh);
+  }
+  const prims = buildPrims();
+  const data = fieldImg.data;
+  for (let gy = 0; gy < gh; gy++){
+    const py = y0 + (gy + 0.5) * FIELD_CELL;
+    for (let gx = 0; gx < gw; gx++){
+      const px = x0 + (gx + 0.5) * FIELD_CELL;
+      /* blend within each group first, then join the groups with the
+         weak neck blend; fill colour comes from the nearest primitive
+         (uniform skin across body parts, so seams cannot appear) */
+      let dBody = 1e9, dHead = 1e9, best = 1e9, col = COL.skin;
+      for (let i = 0; i < prims.length; i++){
+        const p = prims[i];
+        /* exact early-out: the bbox distance lb lower-bounds the true
+           pd. If lb already exceeds the running nearest distance AND
+           the running group field + blend radius, this primitive can
+           neither win the colour nor change the smin — skip it. */
+        let lbx = p.bx0 - px; if (lbx < 0) lbx = px - p.bx1;
+        let lby = p.by0 - py; if (lby < 0) lby = py - p.by1;
+        if (lbx > 0 || lby > 0){
+          const lb = Math.sqrt((lbx > 0 ? lbx * lbx : 0) + (lby > 0 ? lby * lby : 0));
+          const dG = p.g === 1 ? dHead : dBody;
+          const kG = p.g === 1 ? SMIN_K_HEAD : SMIN_K_BODY;
+          if (lb >= best && lb >= dG + kG) continue;
+        }
+        const pd = primDist(p, px, py);
+        if (pd < best){ best = pd; col = p.c; }
+        if (p.g === 1) dHead = smin(dHead, pd, SMIN_K_HEAD);
+        else dBody = smin(dBody, pd, SMIN_K_BODY);
+      }
+      const d = smin(dBody, dHead, SMIN_K_NECK);
+      const o = (gy * gw + gx) * 4;
+      if (d < 0){
+        /* fill. The outer FIELD_CELL px ramps toward ink, so the
+           fill->outline boundary follows the true distance instead
+           of stair-stepping from cell to cell */
+        const w = Math.max(0, Math.min(1, (d + FIELD_CELL) / FIELD_CELL));
+        data[o]     = Math.round(col[0] + (COL.ink[0] - col[0]) * w);
+        data[o + 1] = Math.round(col[1] + (COL.ink[1] - col[1]) * w);
+        data[o + 2] = Math.round(col[2] + (COL.ink[2] - col[2]) * w);
+        data[o + 3] = 255;
+      }
+      else if (d < OUTLINE_W + FIELD_CELL){
+        /* ink band, anti-aliased over one cell at its outer edge */
+        const a = Math.max(0, Math.min(1, (OUTLINE_W - d) / FIELD_CELL + 0.5));
+        data[o] = COL.ink[0]; data[o + 1] = COL.ink[1]; data[o + 2] = COL.ink[2];
+        data[o + 3] = Math.round(255 * a);
+      }
+      else data[o + 3] = 0;
+    }
+  }
+  fieldCtx.putImageData(fieldImg, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(fieldCv, x0, y0, BW, BH);
+  /* soft belly highlight, as before */
   const ax = torsoAxis();
-  const neck = { x: C.neckX, y: C.neckY };
-  /* plump torso: a thick rounded segment hip -> neck, slightly pear-shaped */
-  const grad = ctx.createLinearGradient(C.x, C.y - 10, C.x, C.y + 26);
-  grad.addColorStop(0, P.colors.skin); grad.addColorStop(1, P.colors.skinShade);
-  ctx.strokeStyle = grad; ctx.lineCap = 'round';
-  ctx.lineWidth = 48;
-  ctx.beginPath(); ctx.moveTo(C.x, C.y + 6); ctx.lineTo(neck.x, neck.y + 8); ctx.stroke();
-  /* belly highlight */
-  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillStyle = 'rgba(255,255,255,0.30)';
   const bx = C.x + ax.x * 16 + C.facing * 6, by = C.y + ax.y * 16 + 10;
-  ctx.beginPath(); ctx.ellipse(bx, by, 13, 16, C.lean * C.facing, 0, 6.2832); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(bx, by, 12, 15, C.lean * C.facing, 0, 6.2832); ctx.fill();
 }
 
-function drawHead(){
+/* face decals on top of the SDF silhouette: cheek, eye, mouth.
+   Positions / sizes are matched to the 3D maru.js decals, in units
+   of the head radius (3D head sphere r = 0.5, centre headY = 1.95,
+   face spec coords offset by faceOffset = headY - 2.5):
+   - eye:   spec (±0.18, 2.34) -> 0.36R toward the side, 0.32R BELOW
+     centre; decal box 0.10 x 0.14 (x stretched by headWidth ~1.15),
+     ink disc drawn at 120/128 of the box -> ~0.22R x 0.26R, plain
+     ink, NO highlight in 3D.
+   - cheek: spec (±0.36, 2.30) -> 0.72R lateral, 0.40R below centre;
+     decal 0.30 x 0.30 with a radial gradient (solid cheek colour to
+     60% of the radius, fading to transparent at the rim). In this
+     side view the lateral 0.72R is read as its spherical projection
+     onto the facing axis: sqrt(1 - 0.72^2 - 0.40^2) = 0.57R.
+   - mouth: the 3D maru has NO mouth decal. The startle "o" below is
+     a 2D-only behaviour; it keeps its old offset relative to the eye
+     (+0.21R forward, +0.38R down from the eye centre). */
+function drawFace(){
   const C = creature, P = PARAMS;
   const hx = C.headX, hy = C.headY, R = P.headR;
   const f = C.facing;
 
-  /* single horn: tapered, leaning slightly forward (maru.js hornTilt) */
-  const tiltA = (C.headLean + P.hornTilt) * f;
-  const baseX = hx - Math.sin(C.headLean * f) * R * 0.15, baseY = hy - R * 0.88;
-  const tipX = baseX + Math.sin(tiltA) * P.hornLen, tipY = baseY - Math.cos(tiltA) * P.hornLen;
-  const perp = { x: Math.cos(tiltA), y: Math.sin(tiltA) };
-  ctx.fillStyle = P.colors.horn;
-  ctx.strokeStyle = P.colors.ink; ctx.lineWidth = 1.6;
+  const cheekX = hx + f * R * 0.57, cheekY = hy + R * 0.40;
+  const cg = ctx.createRadialGradient(cheekX, cheekY, 0, cheekX, cheekY, R * 0.30);
+  cg.addColorStop(0, P.colors.cheek);
+  cg.addColorStop(0.6, P.colors.cheek);
+  cg.addColorStop(1, 'rgba(255,184,173,0)');
+  ctx.fillStyle = cg;
   ctx.beginPath();
-  ctx.moveTo(baseX - perp.x * 6.5, baseY - perp.y * 6.5);
-  ctx.quadraticCurveTo(baseX - perp.x * 3 + Math.sin(tiltA) * P.hornLen * 0.5,
-                       baseY - perp.y * 3 - Math.cos(tiltA) * P.hornLen * 0.5, tipX, tipY);
-  ctx.quadraticCurveTo(baseX + perp.x * 3 + Math.sin(tiltA) * P.hornLen * 0.5,
-                       baseY - perp.y * 3 - Math.cos(tiltA) * P.hornLen * 0.5,
-                       baseX + perp.x * 6.5, baseY + perp.y * 6.5);
-  ctx.closePath(); ctx.fill(); ctx.stroke();
-
-  /* round head with a slight bottom bulge (maru.js bottomBulge) */
-  const grad = ctx.createLinearGradient(hx, hy - R, hx, hy + R);
-  grad.addColorStop(0, P.colors.skin); grad.addColorStop(1, P.colors.skinShade);
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.ellipse(hx, hy + R * 0.06, R * 0.96, R * 1.02, 0, 0, 6.2832);
+  ctx.arc(cheekX, cheekY, R * 0.30, 0, 6.2832);
   ctx.fill();
 
-  /* cheek (front-lower) */
-  ctx.fillStyle = P.colors.cheek;
-  ctx.globalAlpha = 0.85;
-  ctx.beginPath();
-  ctx.ellipse(hx + f * R * 0.52, hy + R * 0.34, 8.5, 6, 0, 0, 6.2832);
-  ctx.fill();
-  ctx.globalAlpha = 1;
-
-  /* eye: maru-style ink ellipse; wide + mouth "o" when surprised */
   const look = pointer.active
     ? { x: Math.max(-1, Math.min(1, (pointer.x - hx) / 90)), y: Math.max(-1, Math.min(1, (pointer.y - hy) / 90)) }
     : { x: f * 0.6, y: 0.1 };
-  const ex = hx + f * R * 0.34 + look.x * 2.4, ey = hy - R * 0.08 + look.y * 2;
+  const ex = hx + f * R * 0.36 + look.x * 2.4, ey = hy + R * 0.32 + look.y * 2;
   if (C.surpriseT > 0){
     ctx.fillStyle = '#ffffff';
     ctx.beginPath(); ctx.arc(ex, ey, 8.6, 0, 6.2832); ctx.fill();
     ctx.fillStyle = P.colors.ink;
     ctx.beginPath(); ctx.arc(ex + look.x * 2, ey + look.y * 1.6, 4.2, 0, 6.2832); ctx.fill();
-    /* small open mouth */
-    ctx.beginPath(); ctx.ellipse(hx + f * R * 0.55, hy + R * 0.30, 3.6, 4.6, 0, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(hx + f * R * 0.57, ey + R * 0.38, 3.6, 4.6, 0, 0, 6.2832); ctx.fill();
   } else {
     ctx.fillStyle = P.colors.ink;
-    const ry = C.blink ? 0.8 : 7.2;
-    ctx.beginPath(); ctx.ellipse(ex, ey, 4.4, ry, 0, 0, 6.2832); ctx.fill();
-    if (!C.blink){
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath(); ctx.arc(ex + 1.2, ey - 2.4, 1.3, 0, 6.2832); ctx.fill();
-    }
+    const ry = C.blink ? 0.8 : R * 0.13;
+    ctx.beginPath(); ctx.ellipse(ex, ey, R * 0.11, ry, 0, 0, 6.2832); ctx.fill();
   }
 }
 
@@ -634,6 +828,13 @@ if (demo){
       if (st && st.stepT > 0.3 && st.stepT < 0.75 && sep > 22 && Math.abs(creature.vx) > 60) break;
     }
     if (demo === 'walkskel') showSkeleton = true;
+  } else if (demo === 'stand'){
+    /* stand still until settled: both feet planted, ~full leg extension */
+    for (let i = 0; i < 500; i++){
+      creature.modeT = 999; creature.idleLook = 0.99;   // wander branch: targetSpeed 0
+      step(DT / 2); step(DT / 2);
+      if (i > 90 && Math.abs(creature.vx) < 3 && legs.every(l => !l.stepping)) break;
+    }
   } else if (demo === 'startle'){
     pointer.active = true; pointer.x = creature.x + 240; pointer.y = groundY(creature.x + 240);
     run(50);

@@ -666,6 +666,47 @@ const skinMat = (() => {
   ramp.needsUpdate = true;
   return new THREE.MeshToonMaterial({ color:0xffe8d6, gradientMap: ramp });
 })();
+/* 脚の形状：本体のSDF脚（半径0.12のカプセル）と足（foot.scale 1.40 の楕円体：
+   半径 0.224/0.14/0.28）に合わせ、細い棒ではなく「体の続き」に見える太さにする。
+   骨は単位高さ（-0.5〜0.5）の旋盤形状で、両端が丸く膨らみ、a端→b端で太さが変わる */
+function limbGeometry(rA, rB, seg = 16){
+  const ctrl = [ // [t, 半径倍率]（t=0 が a 端、t=1 が b 端）
+    [0.00, 0.00], [0.04, 0.60], [0.10, 0.87], [0.18, 0.985],
+    [0.50, 1.00],
+    [0.82, 0.985], [0.90, 0.87], [0.96, 0.60], [1.00, 0.00]
+  ];
+  const fAt = (t) => {   // 制御点を smoothstep で補間し、法線の折れ（輪っか模様）を消す
+    for (let i = 1; i < ctrl.length; i++){
+      if (t <= ctrl[i][0]){
+        const [t0, f0] = ctrl[i - 1], [t1, f1] = ctrl[i];
+        const k = (t - t0) / (t1 - t0);
+        return f0 + (f1 - f0) * (k * k * (3 - 2 * k));
+      }
+    }
+    return 0;
+  };
+  const pts = [];
+  const N = 28;
+  for (let i = 0; i <= N; i++){
+    const t = i / N;
+    pts.push(new THREE.Vector2(
+      Math.max(THREE.MathUtils.lerp(rA, rB, t) * fAt(t), 0.0001), t - 0.5));
+  }
+  return new THREE.LatheGeometry(pts, seg);
+}
+/* 輪郭線（maru.js と同じ法線押し出しシェーダ、色は ink に一致） */
+function legOutlineMat(thickness){
+  return new THREE.ShaderMaterial({
+    uniforms: { color: { value: new THREE.Color(0x2a2128) }, thickness: { value: thickness } },
+    side: THREE.BackSide,
+    vertexShader: 'uniform float thickness;void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position+normal*thickness,1.0);}',
+    fragmentShader: 'uniform vec3 color;void main(){gl_FragColor=vec4(color,1.0);\n#include <colorspace_fragment>\n}'
+  });
+}
+const boneOutlineMat = legOutlineMat(0.013);
+const footOutlineMat = legOutlineMat(0.055);  // 足は非均一スケールなのでローカルでは厚めに
+const FOOT_R = { x: 0.21, y: 0.13, z: 0.265 };  // 足の楕円体半径（SDFの足に寄せた大きめサイズ）
+
 const legDefs = [
   { name:'L', side:-1 },
   { name:'R', side: 1 }
@@ -675,15 +716,25 @@ for (const def of legDefs){
   const anchor = new THREE.Object3D();
   anchor.position.set(def.side * HIP_HALF, 0, 0);
   bodyG.add(anchor);
-  const upper = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.060, 0.086, 1, 10), skinMat));
-  const lower = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.062, 1, 10), skinMat));
-  const knee  = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.072, 10, 8), skinMat));
-  const foot  = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.10, 12, 10), skinMat));
-  foot.scale.set(1.05, 0.55, 1.7);
-  scene.add(upper, lower, knee, foot);
+  const upperGeo = limbGeometry(0.135, 0.110);   // 大腿：股 0.135 → 膝 0.110
+  const lowerGeo = limbGeometry(0.110, 0.104);   // 脛：膝 0.110 → 足首 0.104
+  const kneeGeo  = new THREE.SphereGeometry(0.112, 14, 12);
+  const footGeo  = new THREE.SphereGeometry(1, 20, 14);
+  const upper = shadowed(new THREE.Mesh(upperGeo, skinMat));
+  const lower = shadowed(new THREE.Mesh(lowerGeo, skinMat));
+  const knee  = shadowed(new THREE.Mesh(kneeGeo, skinMat));
+  const foot  = shadowed(new THREE.Mesh(footGeo, skinMat));
+  const upperOl = new THREE.Mesh(upperGeo, boneOutlineMat);
+  const lowerOl = new THREE.Mesh(lowerGeo, boneOutlineMat);
+  const kneeOl  = new THREE.Mesh(kneeGeo, boneOutlineMat);
+  const footOl  = new THREE.Mesh(footGeo, footOutlineMat);
+  foot.scale.set(FOOT_R.x, FOOT_R.y, FOOT_R.z);
+  footOl.scale.copy(foot.scale);
+  scene.add(upper, lower, knee, foot, upperOl, lowerOl, kneeOl, footOl);
   legs.push({
     ...def,
     anchor, upper, lower, kneeMesh: knee, footMesh: foot,
+    upperOl, lowerOl, kneeOl, footOl,
     hipWorld: new THREE.Vector3(),
     footPos: new THREE.Vector3(),
     home: new THREE.Vector3(),
@@ -1078,8 +1129,16 @@ function updateWalker(dt, t){
     placeBone(leg.lower, leg.kneePos, leg.footPos);
     leg.kneeMesh.position.copy(leg.kneePos);
     leg.footMesh.position.copy(leg.footPos);
-    leg.footMesh.position.y += 0.045;
-    leg.footMesh.position.addScaledVector(_fwd, 0.05);
+    leg.footMesh.position.y += 0.10;
+    leg.footMesh.position.addScaledVector(_fwd, 0.06);
+    /* 輪郭線メッシュを本体メッシュに追随させる */
+    for (const [mesh, ol] of [[leg.upper, leg.upperOl], [leg.lower, leg.lowerOl]]){
+      ol.position.copy(mesh.position);
+      ol.quaternion.copy(mesh.quaternion);
+      ol.scale.copy(mesh.scale);
+    }
+    leg.kneeOl.position.copy(leg.kneePos);
+    leg.footOl.position.copy(leg.footMesh.position);
   }
 
   /* --- 骨格表示の更新 --- */
