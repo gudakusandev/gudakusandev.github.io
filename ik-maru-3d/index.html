@@ -694,7 +694,7 @@ const PARAM_DEFS = [
   { key:'hipHalf',   label:'股幅（脚の付け根の左右）', min:0.06,  max:0.26, step:0.005, def:0.15 },
   { key:'standH',    label:'股の高さ',                 min:0.58,  max:0.84, step:0.005, def:0.74 },
   { key:'footFwd',   label:'足の前後（前＋）',         min:-0.15, max:0.30, step:0.005, def:0.06 },
-  { key:'footUp',    label:'足の上下',                 min:-0.04, max:0.16, step:0.005, def:0.10 },
+  { key:'footUp',    label:'足の上下',                 min:-0.04, max:0.16, step:0.005, def:0.12 },
   { key:'footSide',  label:'足の左右（外＋）',         min:-0.12, max:0.12, step:0.005, def:0.00 },
   { key:'footScale', label:'足の大きさ',               min:0.60,  max:1.60, step:0.01,  def:1.00 },
   { key:'thighR',    label:'太腿の太さ',               min:0.60,  max:1.80, step:0.01,  def:1.00 },
@@ -751,7 +751,32 @@ function legOutlineMat(thickness){
 }
 const boneOutlineMat = legOutlineMat(0.013);
 const footOutlineMat = legOutlineMat(0.055);  // 足は非均一スケールなのでローカルでは厚めに
-const FOOT_R = { x: 0.21, y: 0.13, z: 0.265 };  // 足の楕円体半径（SDFの足に寄せた大きめサイズ）
+const FOOT_R = { x: 0.21, y: 0.15, z: 0.265 };  // 足の楕円体半径（SDFの足に寄せた大きめサイズ）
+/* 足の形状：単位球を整形し、甲（上面）を靴型にする。
+   そのままの楕円体だと甲が高く丸くなり、脛の下部が足に埋まって足首が読めないため、
+   上面は足首の位置で高く・つま先と踵で低いドームにし、裏は少し平らにして接地感を出す。
+   +z がつま先で、メッシュは進行方向へ回して使う */
+function footGeometry(){
+  const geo = new THREE.SphereGeometry(1, 24, 18);
+  const pos = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++){
+    v.fromBufferAttribute(pos, i);
+    if (v.y > 0){
+      /* 甲は足首（z≒-0.22、脛が入る位置）で高く、つま先と踵へ低くなる靴型のドーム。
+         脛の末端を甲が包むので「脛→足首→足」と読める */
+      const g = Math.exp(-Math.pow((v.z + 0.22) / 0.85, 2));
+      v.y *= 0.38 + 0.46 * g;          // 甲の高さ：足首 0.84 ／ 両端 約 0.38（単位球比）
+    } else {
+      v.y *= 0.80;                     // 裏は少し平らに
+    }
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+/* 整形後の足の実寸（FOOT_R 倍）：裏は中心から 0.12 下、甲の最高点（足首付近）は
+   中心から約 0.126 上、つま先・踵では約 0.03 上。足裏が地面に着く中心高さ = 0.12 = footUp の初期値 */
 
 const legDefs = [
   { name:'L', side:-1 },
@@ -765,7 +790,7 @@ for (const def of legDefs){
   const upperGeo = limbGeometry(0.135, 0.110);   // 大腿：股 0.135 → 膝 0.110
   const lowerGeo = limbGeometry(0.110, 0.104);   // 脛：膝 0.110 → 足首 0.104
   const kneeGeo  = new THREE.SphereGeometry(0.112, 14, 12);
-  const footGeo  = new THREE.SphereGeometry(1, 20, 14);
+  const footGeo  = footGeometry();
   const upper = shadowed(new THREE.Mesh(upperGeo, skinMat));
   const lower = shadowed(new THREE.Mesh(lowerGeo, skinMat));
   const knee  = shadowed(new THREE.Mesh(kneeGeo, skinMat));
@@ -1254,6 +1279,7 @@ function updateWalker(dt, t){
     leg.footMesh.position.y += params.footUp;
     leg.footMesh.position.addScaledVector(_fwd, params.footFwd);
     leg.footMesh.position.addScaledVector(_right, leg.side * params.footSide);
+    leg.footMesh.rotation.y = creature.heading;  // 甲の傾斜（低→高）が進行方向と一致するように
     /* 輪郭線メッシュを本体メッシュに追随させる */
     for (const [mesh, ol] of [[leg.upper, leg.upperOl], [leg.lower, leg.lowerOl]]){
       ol.position.copy(mesh.position);
@@ -1262,6 +1288,7 @@ function updateWalker(dt, t){
     }
     leg.kneeOl.position.copy(leg.kneePos);
     leg.footOl.position.copy(leg.footMesh.position);
+    leg.footOl.rotation.y = creature.heading;
   }
 
   /* --- 骨格表示の更新 --- */
@@ -1415,6 +1442,11 @@ function runShot(name){
   if (name === 'flat'){
     place(4.4, 1.6, -2.0, 5.4);
     sim(66);
+  } else if (name === 'front'){
+    /* 正面寄りの寄りカット：足まわりの確認用 */
+    place(0.0, -2.2, 0.0, 6.0);
+    sim(40);
+    camFwd = 3.6; camRight = 0.5; camUp = 0.55;
   } else if (name === 'stairs'){
     place(-6.0, -10.2, -6.0, -16.6);
     for (let i = 0; i < 240 && creature.pos.z > -11.55; i++) sim(1);
