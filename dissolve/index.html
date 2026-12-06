@@ -43,7 +43,10 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline
   <div class="row" id="vizRow" style="display:none"><span class="lbl">出っ張り量</span>
     <input type="range" id="vSlider" min="0" max="1.6" step="0.02" value="0.8">
     <span class="val" id="vVal"></span></div>
-  <p id="vizNote" style="display:none;font-size:12.5px;color:var(--sub);margin:0;line-height:1.6">球モード：表面をノイズ値−閾値で法線方向に出っ張らせ、閾値以上＝赤／以下＝青に塗ります。白い帯が、ディゾルブで発光する「縁」の場所。溶解量スライダーがそのまま閾値です。隆起の陰影は、変位後の表面法線を場の勾配（有限差分）から再計算して付けています。</p>
+  <p id="vizNote" style="display:none;font-size:12.5px;color:var(--sub);margin:0;line-height:1.6">球モード：表面をノイズ値−閾値で法線方向に出っ張らせ、閾値以上＝赤／以下＝青に塗ります。白い帯が、ディゾルブで発光する「縁」の場所。溶解量スライダーがそのまま閾値です。隆起の陰影は、変位後の表面法線を場の勾配（有限差分）から再計算して付けています。「赤を消す」を ON にすると、赤い側（閾値以上）を実際に discard します。隆起はそのままで、カットの縁にはまる側と同じ発光色が付きます。</p>
+  <div class="row" id="cutRow" style="display:none"><span class="lbl">赤を消す</span>
+    <button class="tg" id="btnCut" aria-pressed="false">赤を消す OFF</button>
+    <span style="font-size:12.5px;color:var(--sub)">閾値以上の赤い側を discard（隆起はそのまま）</span></div>
   <div class="row"><span class="lbl">溶解量</span>
     <input type="range" id="dSlider" min="0" max="1" step="0.002" value="0">
     <span class="val" id="dVal"></span></div>
@@ -222,6 +225,7 @@ scene.add(maru);
 const vizUniforms = {
   uDisp: { value: 0.8 },
   uBand: { value: 0.035 },
+  uCut: { value: 0 },
 };
 // 変位後の表面は P(p) = p + n(p)·(f(p) − T)·D（球では n(p) = normalize(p − C)、C は球の中心）。
 // 'grad' 方式：頂点シェーダーで場を接平面2方向へ有限差分し、変位後の近傍点から
@@ -234,7 +238,7 @@ const VIZ_GRAD_GLSL = /* glsl */`
   }
 `;
 function createVizMaterial(mode = 'grad') {
-  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: mode === 'flat' });
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: mode === 'flat', side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, shared, vizUniforms);
     shader.vertexShader = shader.vertexShader
@@ -254,12 +258,21 @@ function createVizMaterial(mode = 'grad') {
         float vField = dissolveField(position);
         transformed += vec3(normal) * (vField - uThreshold) * uDisp;`);
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;\nuniform float uBand;\n' + NOISE_GLSL)
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;\nuniform float uBand;\nuniform float uCut;\nuniform vec3 uEdgeColor;\nuniform float uEdgeIntensity;\n' + NOISE_GLSL + '\nfloat gCutGlow = 0.0;')
       .replace('#include <color_fragment>', `#include <color_fragment>
         float fD = dissolveField(vObjPos) - uThreshold;
+        // 「赤を消す」：uCut 0→1 でカット境界が場の高い側から 0（＝閾値）まで下りてきて、
+        // 最終的に field >= threshold の赤い側が discard される。変位・法線は一切変えない。
+        float cutLine = (1.0 - uCut) * 1.6;
+        if (fD > cutLine) discard;
+        // カットの縁（残る青側の境界付近）に、まる側ディゾルブと同じ発光色を付ける
+        // 残る側は境界の下側なので、境界で 1・帯幅ぶん下で 0 になる向きに減衰させる
+        gCutGlow = uCut * smoothstep(cutLine - uEdgeWidth, cutLine, fD);
         vec3 vizCol = mix(vec3(0.13, 0.32, 0.85), vec3(0.90, 0.22, 0.16), smoothstep(-0.012, 0.012, fD));
-        vizCol = mix(vizCol, vec3(1.0), (1.0 - smoothstep(0.0, uBand, abs(fD))) * 0.92);
-        diffuseColor.rgb = vizCol;`);
+        vizCol = mix(vizCol, vec3(1.0), (1.0 - smoothstep(0.0, uBand, abs(fD))) * 0.92 * (1.0 - uCut));
+        diffuseColor.rgb = vizCol;`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        totalEmissiveRadiance += uEdgeColor * (gCutGlow * gCutGlow) * uEdgeIntensity;`);
   };
   mat.customProgramCacheKey = () => 'dissolve-viz-' + mode;
   return mat;
@@ -275,7 +288,7 @@ sphere.visible = false;
 scene.add(sphere);
 
 // ---- 状態とUI ----
-const state = { dissolve: 0, spin: true, anim: null, subject: 'maru' };
+const state = { dissolve: 0, spin: true, anim: null, subject: 'maru', cut: 0, cutTarget: 0 };
 const $ = (id) => document.getElementById(id);
 const dSlider = $('dSlider'), nSlider = $('nSlider'), eSlider = $('eSlider'), sSlider = $('sSlider');
 function applyDissolve() {
@@ -291,12 +304,18 @@ function setSubject(s) {
   $('btnSphere').setAttribute('aria-pressed', String(s === 'sphere'));
   $('vizRow').style.display = s === 'sphere' ? '' : 'none';
   $('vizNote').style.display = s === 'sphere' ? '' : 'none';
+  $('cutRow').style.display = s === 'sphere' ? '' : 'none';
   applyDissolve();
 }
 $('btnMaru').addEventListener('click', () => setSubject('maru'));
 $('btnSphere').addEventListener('click', () => setSubject('sphere'));
 const vSlider = $('vSlider');
 vSlider.addEventListener('input', () => { vizUniforms.uDisp.value = +vSlider.value; $('vVal').textContent = (+vSlider.value).toFixed(2); });
+$('btnCut').addEventListener('click', (e) => {
+  state.cutTarget = state.cutTarget ? 0 : 1;
+  e.currentTarget.setAttribute('aria-pressed', String(!!state.cutTarget));
+  e.currentTarget.textContent = state.cutTarget ? '赤を消す ON' : '赤を消す OFF';
+});
 $('vVal').textContent = vizUniforms.uDisp.value.toFixed(2);
 dSlider.addEventListener('input', () => { state.anim = null; state.dissolve = +dSlider.value; applyDissolve(); });
 nSlider.addEventListener('input', () => { shared.uNoiseScale.value = +nSlider.value; $('nVal').textContent = (+nSlider.value).toFixed(2); });
@@ -328,6 +347,10 @@ if (q.has('e')) { shared.uEdgeWidth.value = +q.get('e'); eSlider.value = q.get('
 if (q.has('s')) { shared.uSlope.value = +q.get('s'); sSlider.value = q.get('s'); }
 if (q.has('c')) shared.uEdgeColor.value.set(q.get('c'));
 if (q.has('viz')) setSubject('sphere');
+if (q.has('cut')) {
+  state.cut = state.cutTarget = 1; vizUniforms.uCut.value = 1;
+  const b = $('btnCut'); b.setAttribute('aria-pressed', 'true'); b.textContent = '赤を消す ON';
+}
 if (q.has('disp')) { vizUniforms.uDisp.value = +q.get('disp'); vSlider.value = q.get('disp'); $('vVal').textContent = vizUniforms.uDisp.value.toFixed(2); }
 if (q.has('shade') && vizMaterials[q.get('shade')]) { vizMode = q.get('shade'); sphere.material = vizMaterials[vizMode]; }
 $('nVal').textContent = shared.uNoiseScale.value.toFixed(2);
@@ -356,6 +379,9 @@ function tick() {
     applyDissolve();
     if (t >= 1) state.anim = null;
   }
+  state.cut += (state.cutTarget - state.cut) * Math.min(1, dt * 4.5);
+  if (Math.abs(state.cutTarget - state.cut) < 0.002) state.cut = state.cutTarget;
+  vizUniforms.uCut.value = state.cut;
   if (state.spin) { maru.rotation.y += dt * 0.35; sphere.rotation.y += dt * 0.35; }
   maru.position.y = Math.sin(performance.now() * 0.0016) * 0.02;
   renderer.render(scene, camera);
@@ -396,6 +422,7 @@ window.__frame = (t) => {
 window.__setDissolve = (v) => { state.dissolve = v; applyDissolve(); renderer.render(scene, camera); };
 window.__setSubject = (s) => { setSubject(s); renderer.render(scene, camera); };
 window.__setShade = (m) => { if (vizMaterials[m]) { vizMode = m; sphere.material = vizMaterials[m]; } renderer.render(scene, camera); };
+window.__setCut = (v) => { state.cut = state.cutTarget = v; vizUniforms.uCut.value = v; renderer.render(scene, camera); };
 
 // ---- 撮影用：球の可視化だけの単体動画（?capture=1&vizonly=1、13秒） ----
 // 0-1.2s 出っ張りが育つ（閾値は低め固定）→ 1.2-10.5s 閾値を上げて境界が球面を移動
@@ -413,6 +440,35 @@ if (new URLSearchParams(location.search).has('vizonly')) {
     state.dissolve = d;
     dSlider.value = d;
     applyDissolve();
+    sphere.rotation.y = t * 0.4;
+    renderer.render(scene, camera);
+  };
+}
+
+// ---- 撮影用：球の可視化＋「赤を消す」単体動画（?capture=1&vizcut=1、16秒） ----
+// 0-1.2s 出っ張りが育つ（閾値は低め固定）→ 1.2-6.0s 閾値を上げて赤青が半々に
+// → 6.0-7.5s 半々のまま静止 → 7.5-9.5s 「赤を消す」が効いて赤い側が消える
+// → 9.5-12.5s 青い隆起面だけが残った状態 → 12.5-14.5s 戻して全体が復元 → 14.5-16s 静止。
+// 回転はゆっくり一定。変位・法線はカット中も変えない。
+if (new URLSearchParams(location.search).has('vizcut')) {
+  const easeIO = (u) => u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+  const easeO = (u) => { const s = Math.min(1, Math.max(0, u)); return s * s * (3 - 2 * s); };
+  const baseDisp = vizUniforms.uDisp.value;
+  window.__frame = (t) => {
+    setSubject('sphere');
+    let d, cut;
+    if (t < 1.2) { d = 0.12; vizUniforms.uDisp.value = baseDisp * easeO(t / 1.2); cut = 0; }
+    else if (t < 6.0) { d = 0.12 + 0.40 * easeIO((t - 1.2) / 4.8); vizUniforms.uDisp.value = baseDisp; cut = 0; }
+    else if (t < 7.5) { d = 0.52; vizUniforms.uDisp.value = baseDisp; cut = 0; }
+    else if (t < 9.5) { d = 0.52; vizUniforms.uDisp.value = baseDisp; cut = easeIO((t - 7.5) / 2.0); }
+    else if (t < 12.5) { d = 0.52; vizUniforms.uDisp.value = baseDisp; cut = 1; }
+    else if (t < 14.5) { d = 0.52; vizUniforms.uDisp.value = baseDisp; cut = 1 - easeIO((t - 12.5) / 2.0); }
+    else { d = 0.52; vizUniforms.uDisp.value = baseDisp; cut = 0; }
+    state.dissolve = d;
+    dSlider.value = d;
+    applyDissolve();
+    state.cut = state.cutTarget = cut;
+    vizUniforms.uCut.value = cut;
     sphere.rotation.y = t * 0.4;
     renderer.render(scene, camera);
   };
