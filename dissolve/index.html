@@ -33,10 +33,17 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline
 <body>
 <header>
   <h1>Dissolve（溶解）― アルゴリズム予想 → Web再実装</h1>
-  <p>仮説：フラグメントごとにノイズ値としきい値を比べ、低い所を discard する。境界の帯だけ発光させる。被験体「まる」で検証します。</p>
+  <p>仮説：フラグメントごとにノイズ値としきい値を比べ、低い所を discard する。境界の帯だけ発光させる。被験体「まる」で検証します。「球（閾値の可視化）」モードでは、ノイズ場と閾値の関係そのものを球で見える化します。</p>
 </header>
 <div id="stage"><p id="status">シーンを生成しています…</p></div>
 <div class="panel">
+  <div class="row"><span class="lbl">被験体</span>
+    <button class="tg" id="btnMaru" aria-pressed="true">まる</button>
+    <button class="tg" id="btnSphere" aria-pressed="false">球（閾値の可視化）</button></div>
+  <div class="row" id="vizRow" style="display:none"><span class="lbl">出っ張り量</span>
+    <input type="range" id="vSlider" min="0" max="1.2" step="0.02" value="0.55">
+    <span class="val" id="vVal"></span></div>
+  <p id="vizNote" style="display:none;font-size:12.5px;color:var(--sub);margin:0;line-height:1.6">球モード：表面をノイズ値−閾値で法線方向に出っ張らせ、閾値以上＝赤／以下＝青に塗ります。白い帯が、ディゾルブで発光する「縁」の場所。溶解量スライダーがそのまま閾値です。</p>
   <div class="row"><span class="lbl">溶解量</span>
     <input type="range" id="dSlider" min="0" max="1" step="0.002" value="0">
     <span class="val" id="dVal"></span></div>
@@ -208,15 +215,66 @@ maru.traverse((o) => {
 });
 scene.add(maru);
 
+// ---- 閾値の可視化（球） ----
+// まる用と同じ dissolveField を頂点シェーダーでも計算し、
+// (field − threshold) で法線方向へ変位。フラグメントでは場を再計算して
+// 閾値以上＝赤／以下＝青／境界の狭い帯＝白 に塗る。
+const vizUniforms = {
+  uDisp: { value: 0.55 },
+  uBand: { value: 0.035 },
+};
+function createVizMaterial() {
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, shared, vizUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;\nuniform float uDisp;\n' + NOISE_GLSL)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vObjPos = position;
+        float vField = dissolveField(position);
+        transformed += objectNormal * (vField - uThreshold) * uDisp;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;\nuniform float uBand;\n' + NOISE_GLSL)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        float fD = dissolveField(vObjPos) - uThreshold;
+        vec3 vizCol = mix(vec3(0.13, 0.32, 0.85), vec3(0.90, 0.22, 0.16), smoothstep(-0.012, 0.012, fD));
+        vizCol = mix(vizCol, vec3(1.0), (1.0 - smoothstep(0.0, uBand, abs(fD))) * 0.92);
+        diffuseColor.rgb = vizCol;`);
+  };
+  mat.customProgramCacheKey = () => 'dissolve-viz';
+  return mat;
+}
+// ジオメトリを y∈[0, 2.9] に置き、まる（高さ2.9）と場の座標系を揃える
+const sphereGeo = new THREE.SphereGeometry(1.45, 160, 112);
+sphereGeo.translate(0, 1.45, 0);
+const sphere = new THREE.Mesh(sphereGeo, createVizMaterial());
+sphere.visible = false;
+scene.add(sphere);
+
 // ---- 状態とUI ----
-const state = { dissolve: 0, spin: true, anim: null };
+const state = { dissolve: 0, spin: true, anim: null, subject: 'maru' };
 const $ = (id) => document.getElementById(id);
 const dSlider = $('dSlider'), nSlider = $('nSlider'), eSlider = $('eSlider'), sSlider = $('sSlider');
 function applyDissolve() {
   shared.uThreshold.value = TH_MIN + (TH_MAX - TH_MIN) * state.dissolve;
-  blob.material.opacity = Math.max(0, 1 - state.dissolve * 1.15);
+  blob.material.opacity = state.subject === 'sphere' ? 1 : Math.max(0, 1 - state.dissolve * 1.15);
   $('dVal').textContent = Math.round(state.dissolve * 100) + '%';
 }
+function setSubject(s) {
+  state.subject = s;
+  maru.visible = s === 'maru';
+  sphere.visible = s === 'sphere';
+  $('btnMaru').setAttribute('aria-pressed', String(s === 'maru'));
+  $('btnSphere').setAttribute('aria-pressed', String(s === 'sphere'));
+  $('vizRow').style.display = s === 'sphere' ? '' : 'none';
+  $('vizNote').style.display = s === 'sphere' ? '' : 'none';
+  applyDissolve();
+}
+$('btnMaru').addEventListener('click', () => setSubject('maru'));
+$('btnSphere').addEventListener('click', () => setSubject('sphere'));
+const vSlider = $('vSlider');
+vSlider.addEventListener('input', () => { vizUniforms.uDisp.value = +vSlider.value; $('vVal').textContent = (+vSlider.value).toFixed(2); });
+$('vVal').textContent = vizUniforms.uDisp.value.toFixed(2);
 dSlider.addEventListener('input', () => { state.anim = null; state.dissolve = +dSlider.value; applyDissolve(); });
 nSlider.addEventListener('input', () => { shared.uNoiseScale.value = +nSlider.value; $('nVal').textContent = (+nSlider.value).toFixed(2); });
 eSlider.addEventListener('input', () => { shared.uEdgeWidth.value = +eSlider.value; $('eVal').textContent = (+eSlider.value).toFixed(2); });
@@ -246,6 +304,8 @@ if (q.has('n')) { shared.uNoiseScale.value = +q.get('n'); nSlider.value = q.get(
 if (q.has('e')) { shared.uEdgeWidth.value = +q.get('e'); eSlider.value = q.get('e'); }
 if (q.has('s')) { shared.uSlope.value = +q.get('s'); sSlider.value = q.get('s'); }
 if (q.has('c')) shared.uEdgeColor.value.set(q.get('c'));
+if (q.has('viz')) setSubject('sphere');
+if (q.has('disp')) { vizUniforms.uDisp.value = +q.get('disp'); vSlider.value = q.get('disp'); $('vVal').textContent = vizUniforms.uDisp.value.toFixed(2); }
 $('nVal').textContent = shared.uNoiseScale.value.toFixed(2);
 $('eVal').textContent = shared.uEdgeWidth.value.toFixed(2);
 $('sVal').textContent = shared.uSlope.value === 0 ? '全体' : (shared.uSlope.value > 0 ? '下から' : '上から');
@@ -272,7 +332,7 @@ function tick() {
     applyDissolve();
     if (t >= 1) state.anim = null;
   }
-  if (state.spin) maru.rotation.y += dt * 0.35;
+  if (state.spin) { maru.rotation.y += dt * 0.35; sphere.rotation.y += dt * 0.35; }
   maru.position.y = Math.sin(performance.now() * 0.0016) * 0.02;
   renderer.render(scene, camera);
   if (!CAPTURE) requestAnimationFrame(tick);
@@ -310,6 +370,27 @@ window.__frame = (t) => {
   renderer.render(scene, camera);
 };
 window.__setDissolve = (v) => { state.dissolve = v; applyDissolve(); renderer.render(scene, camera); };
+window.__setSubject = (s) => { setSubject(s); renderer.render(scene, camera); };
+
+// ---- 撮影用：球の可視化だけの単体動画（?capture=1&vizonly=1、13秒） ----
+// 0-1.2s 出っ張りが育つ（閾値は低め固定）→ 1.2-10.5s 閾値を上げて境界が球面を移動
+// → 10.5-13s 閾値を戻す。回転はゆっくり一定。
+if (new URLSearchParams(location.search).has('vizonly')) {
+  const easeIO = (u) => u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+  const easeO = (u) => { const s = Math.min(1, Math.max(0, u)); return s * s * (3 - 2 * s); };
+  window.__frame = (t) => {
+    setSubject('sphere');
+    let d;
+    if (t < 1.2) { d = 0.12; vizUniforms.uDisp.value = 0.55 * easeO(t / 1.2); }
+    else if (t < 10.5) { d = 0.12 + 0.76 * easeIO((t - 1.2) / 9.3); vizUniforms.uDisp.value = 0.55; }
+    else { d = 0.88 - 0.76 * easeIO(Math.min(1, (t - 10.5) / 2.5)); vizUniforms.uDisp.value = 0.55; }
+    state.dissolve = d;
+    dSlider.value = d;
+    applyDissolve();
+    sphere.rotation.y = t * 0.4;
+    renderer.render(scene, camera);
+  };
+}
 </script>
 </body>
 </html>
