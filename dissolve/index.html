@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Dissolve（溶解）シェーダー 予想→再実装 実験</title>
+<style>
+:root{--bg:#eef3fb;--panel:#ffffff;--ink:#22303e;--sub:#5f7185;--line:#d5e0ee;--accent:#e0641e;color-scheme:light;box-sizing:border-box}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141a22;--panel:#1f2833;--ink:#e8eff7;--sub:#9db0c3;--line:#33445a;--accent:#ff8c4a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#141a22;--panel:#1f2833;--ink:#e8eff7;--sub:#9db0c3;--line:#33445a;--accent:#ff8c4a;color-scheme:dark}
+*,*::before,*::after{box-sizing:inherit}
+html,body{margin:0;height:100%}
+body{background:linear-gradient(180deg,#f7e8d8 0%,var(--bg) 55%);color:var(--ink);font-family:"Hiragino Sans","Noto Sans JP",sans-serif;display:flex;flex-direction:column}
+header{padding:10px 16px 4px}
+header h1{font-size:17px;margin:0}
+header p{font-size:12.5px;color:var(--sub);margin:4px 0 0}
+#stage{flex:1;min-height:300px;position:relative}
+#stage canvas{display:block;width:100%;height:100%}
+#status{position:absolute;left:0;right:0;top:45%;text-align:center;color:var(--sub);font-size:14px}
+.panel{background:var(--panel);border-top:1px solid var(--line);padding:14px 18px 16px;display:grid;gap:12px;max-width:680px;width:100%;margin:0 auto;border-radius:18px 18px 0 0}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.lbl{font-size:13px;color:var(--sub);min-width:7em}
+input[type=range]{flex:1;min-width:140px;accent-color:var(--accent)}
+.val{font-size:13px;font-variant-numeric:tabular-nums;min-width:4em}
+.tg{font:inherit;font-size:13.5px;color:var(--ink);background:transparent;border:1.5px solid var(--line);border-radius:999px;padding:7px 13px;cursor:pointer;min-height:38px}
+.tg[aria-pressed="true"]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent)}
+.sw{width:30px;height:30px;border-radius:50%;border:2px solid var(--line);cursor:pointer;padding:0}
+.sw[aria-pressed="true"]{border-color:var(--ink);transform:scale(1.12)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#note{font-size:12.5px;color:var(--sub);margin:0;line-height:1.6}
+</style>
+</head>
+<body>
+<header>
+  <h1>Dissolve（溶解）― アルゴリズム予想 → Web再実装</h1>
+  <p>仮説：フラグメントごとにノイズ値としきい値を比べ、低い所を discard する。境界の帯だけ発光させる。被験体「まる」で検証します。</p>
+</header>
+<div id="stage"><p id="status">シーンを生成しています…</p></div>
+<div class="panel">
+  <div class="row"><span class="lbl">溶解量</span>
+    <input type="range" id="dSlider" min="0" max="1" step="0.002" value="0">
+    <span class="val" id="dVal"></span></div>
+  <div class="row"><span class="lbl">アニメーション</span>
+    <button class="tg" id="btnMelt">▶ 溶ける</button>
+    <button class="tg" id="btnBack">▶ 戻る</button>
+    <button class="tg" id="btnSpin" aria-pressed="true">回転 ON</button></div>
+  <div class="row"><span class="lbl">ノイズの細かさ</span>
+    <input type="range" id="nSlider" min="0.8" max="4.5" step="0.05" value="2.6">
+    <span class="val" id="nVal"></span></div>
+  <div class="row"><span class="lbl">境界の発光幅</span>
+    <input type="range" id="eSlider" min="0.01" max="0.3" step="0.005" value="0.06">
+    <span class="val" id="eVal"></span></div>
+  <div class="row"><span class="lbl">発光色</span>
+    <button class="sw" data-color="#ff7a1a" style="background:#ff7a1a" aria-pressed="true" aria-label="炎オレンジ"></button>
+    <button class="sw" data-color="#37c8ff" style="background:#37c8ff" aria-pressed="false" aria-label="シアン"></button>
+    <button class="sw" data-color="#ff5f9e" style="background:#ff5f9e" aria-pressed="false" aria-label="桜ピンク"></button>
+    <button class="sw" data-color="#8fe33c" style="background:#8fe33c" aria-pressed="false" aria-label="グリーン"></button>
+    <button class="sw" data-color="#fff2cc" style="background:#fff2cc" aria-pressed="false" aria-label="白熱"></button></div>
+  <div class="row"><span class="lbl">溶ける方向</span>
+    <input type="range" id="sSlider" min="-1" max="1" step="0.05" value="0">
+    <span class="val" id="sVal"></span></div>
+  <p id="note">ノイズはテクスチャではなく GLSL の手続き FBM（値ノイズ3オクターブ）。本家 Advanced Dissolve は溶解マップ＋Triplanar投影＋幾何形状マスクで場を作る、という予想との対比が検証ポイント。</p>
+</div>
+<script type="importmap">
+{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { createMaruCharacter } from './vendor/maru.js';
+
+const CAPTURE = new URLSearchParams(location.search).has('capture');
+if (CAPTURE) {
+  document.querySelector('header').style.display = 'none';
+  document.querySelector('.panel').style.display = 'none';
+  document.body.style.background = 'linear-gradient(180deg,#f7e8d8 0%,#eef3fb 55%)';
+}
+const stage = document.getElementById('stage');
+const status = document.getElementById('status');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+camera.position.set(2.7, 2.0, 4.4);
+camera.lookAt(0, 1.15, 0);
+
+scene.add(new THREE.HemisphereLight(0xfff4e0, 0x8a97a8, 1.15));
+const dir = new THREE.DirectionalLight(0xffffff, 1.6);
+dir.position.set(3, 6, 4);
+scene.add(dir);
+
+// 地面
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(7, 48),
+  new THREE.MeshToonMaterial({ color: 0xdfe9d8 })
+);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+// ブロブシャドウ（溶解で薄くなる）
+function blobTexture() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const g = cv.getContext('2d');
+  const r = g.createRadialGradient(64, 64, 4, 64, 64, 62);
+  r.addColorStop(0, 'rgba(30,25,20,0.42)'); r.addColorStop(1, 'rgba(30,25,20,0)');
+  g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(cv);
+}
+const blob = new THREE.Mesh(
+  new THREE.PlaneGeometry(2.3, 2.3),
+  new THREE.MeshBasicMaterial({ map: blobTexture(), transparent: true, depthWrite: false })
+);
+blob.rotation.x = -Math.PI / 2; blob.position.y = 0.005;
+scene.add(blob);
+
+// ---- 溶解シェーダー ----
+const TH_MIN = -0.02, TH_MAX = 1.02;
+const shared = {
+  uThreshold: { value: TH_MIN },
+  uEdgeWidth: { value: 0.06 },
+  uEdgeColor: { value: new THREE.Color('#ff7a1a') },
+  uEdgeIntensity: { value: 1.8 },
+  uNoiseScale: { value: 2.6 },
+  uSlope: { value: 0.0 },
+  uHeight: { value: 2.9 },
+};
+const NOISE_GLSL = /* glsl */`
+  uniform float uThreshold;
+  uniform float uEdgeWidth;
+  uniform float uNoiseScale;
+  uniform float uSlope;
+  uniform float uHeight;
+  float hash13(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+  float vnoise(vec3 p){
+    vec3 i = floor(p); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash13(i);
+    float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+  }
+  float fbm(vec3 p){
+    float s = 0.0; float a = 0.5;
+    for (int i = 0; i < 3; i++){ s += a * vnoise(p); p *= 2.03; a *= 0.5; }
+    return s / 0.875;
+  }
+  float dissolveField(vec3 p){
+    float n = fbm(p * uNoiseScale);
+    float hy = clamp(p.y / uHeight, 0.0, 1.0);
+    return n + uSlope * (hy - 0.5) * 0.9;
+  }
+`;
+function patchMaterial(mat, { glow }) {
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, shared, glow ? { uEdgeColor: shared.uEdgeColor, uEdgeIntensity: shared.uEdgeIntensity } : {});
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvObjPos = position;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos;\nuniform vec3 uEdgeColor;\nuniform float uEdgeIntensity;\n' + NOISE_GLSL + '\nfloat gEdgeGlow = 0.0;')
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+        float dField = dissolveField(vObjPos);
+        if (dField < uThreshold) discard;
+        gEdgeGlow = 1.0 - smoothstep(uThreshold, uThreshold + uEdgeWidth, dField);`)
+      .replace('#include <emissivemap_fragment>', glow
+        ? '#include <emissivemap_fragment>\n totalEmissiveRadiance += uEdgeColor * (gEdgeGlow * gEdgeGlow) * uEdgeIntensity;'
+        : '#include <emissivemap_fragment>');
+  };
+  // プログラムキャッシュをマテリアル種別ごとに分ける
+  mat.customProgramCacheKey = () => 'dissolve' + (glow ? '-glow' : '');
+  return mat;
+}
+function patchOutline(mat) {
+  Object.assign(mat.uniforms, shared);
+  mat.vertexShader = /* glsl */`
+    uniform float thickness;
+    varying vec3 vObjPos;
+    void main(){
+      vObjPos = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position + normal * thickness, 1.0);
+    }`;
+  mat.fragmentShader = /* glsl */`
+    uniform vec3 color;
+    varying vec3 vObjPos;
+    ${NOISE_GLSL}
+    void main(){
+      if (dissolveField(vObjPos) < uThreshold) discard;
+      gl_FragColor = vec4(color, 1.0);
+      #include <colorspace_fragment>
+    }`;
+  mat.needsUpdate = true;
+  return mat;
+}
+
+const maru = createMaruCharacter({}, { resolution: 0.02 });
+maru.traverse((o) => {
+  if (!o.isMesh) return;
+  if (o.name === 'outline') patchOutline(o.material);
+  else if (o.name === 'body') { o.material.side = THREE.DoubleSide; patchMaterial(o.material, { glow: true }); }
+  else patchMaterial(o.material, { glow: false }); // 目・ほっぺのデカール
+});
+scene.add(maru);
+
+// ---- 状態とUI ----
+const state = { dissolve: 0, spin: true, anim: null };
+const $ = (id) => document.getElementById(id);
+const dSlider = $('dSlider'), nSlider = $('nSlider'), eSlider = $('eSlider'), sSlider = $('sSlider');
+function applyDissolve() {
+  shared.uThreshold.value = TH_MIN + (TH_MAX - TH_MIN) * state.dissolve;
+  blob.material.opacity = Math.max(0, 1 - state.dissolve * 1.15);
+  $('dVal').textContent = Math.round(state.dissolve * 100) + '%';
+}
+dSlider.addEventListener('input', () => { state.anim = null; state.dissolve = +dSlider.value; applyDissolve(); });
+nSlider.addEventListener('input', () => { shared.uNoiseScale.value = +nSlider.value; $('nVal').textContent = (+nSlider.value).toFixed(2); });
+eSlider.addEventListener('input', () => { shared.uEdgeWidth.value = +eSlider.value; $('eVal').textContent = (+eSlider.value).toFixed(2); });
+sSlider.addEventListener('input', () => {
+  shared.uSlope.value = +sSlider.value;
+  $('sVal').textContent = shared.uSlope.value === 0 ? '全体' : (shared.uSlope.value > 0 ? '下から' : '上から');
+});
+document.querySelectorAll('.sw').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('.sw').forEach((x) => x.setAttribute('aria-pressed', 'false'));
+  b.setAttribute('aria-pressed', 'true');
+  shared.uEdgeColor.value.set(b.dataset.color);
+}));
+function animateTo(target) {
+  state.anim = { from: state.dissolve, to: target, start: performance.now(), dur: 4200 };
+}
+$('btnMelt').addEventListener('click', () => animateTo(1));
+$('btnBack').addEventListener('click', () => animateTo(0));
+$('btnSpin').addEventListener('click', (e) => {
+  state.spin = !state.spin;
+  e.currentTarget.setAttribute('aria-pressed', String(state.spin));
+  e.currentTarget.textContent = state.spin ? '回転 ON' : '回転 OFF';
+});
+// URLパラメータ（撮影・共有用）
+const q = new URLSearchParams(location.search);
+if (q.has('d')) { state.dissolve = +q.get('d'); dSlider.value = state.dissolve; }
+if (q.has('n')) { shared.uNoiseScale.value = +q.get('n'); nSlider.value = q.get('n'); }
+if (q.has('e')) { shared.uEdgeWidth.value = +q.get('e'); eSlider.value = q.get('e'); }
+if (q.has('s')) { shared.uSlope.value = +q.get('s'); sSlider.value = q.get('s'); }
+if (q.has('c')) shared.uEdgeColor.value.set(q.get('c'));
+$('nVal').textContent = shared.uNoiseScale.value.toFixed(2);
+$('eVal').textContent = shared.uEdgeWidth.value.toFixed(2);
+$('sVal').textContent = shared.uSlope.value === 0 ? '全体' : (shared.uSlope.value > 0 ? '下から' : '上から');
+applyDissolve();
+
+function resize() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(stage);
+resize();
+
+const clock = new THREE.Clock();
+function tick() {
+  const dt = clock.getDelta();
+  if (state.anim) {
+    const a = state.anim;
+    const t = Math.min(1, (performance.now() - a.start) / a.dur);
+    const e = t * t * (3 - 2 * t);
+    state.dissolve = a.from + (a.to - a.from) * e;
+    dSlider.value = state.dissolve;
+    applyDissolve();
+    if (t >= 1) state.anim = null;
+  }
+  if (state.spin) maru.rotation.y += dt * 0.35;
+  maru.position.y = Math.sin(performance.now() * 0.0016) * 0.02;
+  renderer.render(scene, camera);
+  if (!CAPTURE) requestAnimationFrame(tick);
+}
+status.remove();
+tick();
+window.__ready = true;
+
+// ---- 撮影用：決定論タイムライン（?capture=1） ----
+// 場の値が中央に寄るため、見た目の変化が速い帯域（0.35〜0.7）でゆっくり進むキーフレーム補間
+const MELT_KEYS = [[0, 0.10], [0.35, 0.40], [0.7, 0.62], [0.9, 0.80], [1, 1]];
+function meltProfile(u) {
+  for (let i = 1; i < MELT_KEYS.length; i++) {
+    if (u <= MELT_KEYS[i][0]) {
+      const [x0, y0] = MELT_KEYS[i - 1], [x1, y1] = MELT_KEYS[i];
+      const s = (u - x0) / (x1 - x0);
+      return y0 + (y1 - y0) * (s * s * (3 - 2 * s));
+    }
+  }
+  return 1;
+}
+function timelineDissolve(t) {
+  if (t < 1.5) return 0;
+  if (t < 7.5) return meltProfile((t - 1.5) / 6);
+  if (t < 8.5) return 1;
+  if (t < 13.5) return meltProfile(1 - (t - 8.5) / 5);
+  return 0;
+}
+window.__frame = (t) => {
+  state.dissolve = timelineDissolve(t);
+  dSlider.value = state.dissolve;
+  applyDissolve();
+  maru.rotation.y = Math.sin(t * 0.5) * 0.65;
+  maru.position.y = Math.sin(t * 1.6) * 0.02;
+  renderer.render(scene, camera);
+};
+window.__setDissolve = (v) => { state.dissolve = v; applyDissolve(); renderer.render(scene, camera); };
+</script>
+</body>
+</html>
